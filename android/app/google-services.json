@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "79350066179",
+    "project_id": "ma-arif",
+    "storage_bucket": "ma-arif.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:79350066179:android:c48a73566ea96f3d413236",
+        "android_client_info": {
+          "package_name": "com.example.macarif_secondary_school"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDT0xCq9yCoC4h3g2-J20Aa-MxLyz4PDv8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
