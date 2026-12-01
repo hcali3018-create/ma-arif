@@ -16893,9 +16893,12 @@ Future<bool> showImportPreview(BuildContext context, ImportPreview p) async {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Nothing to update'),
-        content: Text('Every student in the file is already saved with the '
-            'same information${p.unchanged > 0 ? ' (${p.unchanged} students)' : ''}. '
-            'Nothing was changed.'),
+        content: Text(p.unchanged > 0
+            ? 'Every student in the file is already saved with the '
+            'same information (${p.unchanged} students). '
+            'Nothing was changed.'
+            : 'No student in the file could be read, so nothing was changed. '
+            'Check the class column (e.g. 1A, 2C).'),
         actions: [
           FilledButton(
               onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
@@ -17155,6 +17158,12 @@ class StudentInfo {
   /// Male / Female, the primary school, the EMIS ID, and how the student
   /// joined (Certificate / Transfer).
   final String gender, primarySchool, emisId, certificate;
+
+  /// Monthly fee of this student: '' = the full fee of the class, 'free' =
+  /// pays nothing, 'percent' = [feeValue] % off, 'amount' = [feeValue] off
+  /// every month.
+  final String feeMode;
+  final double feeValue;
   const StudentInfo(
       {required this.id,
         required this.name,
@@ -17167,12 +17176,59 @@ class StudentInfo {
         this.primarySchool = '',
         this.emisId = '',
         this.certificate = '',
+        this.feeMode = '',
+        this.feeValue = 0,
         this.createdAt});
+
+  /// The fee this student really pays, given the fee of the class.
+  double feeFor(double base) => feeWithDiscount(feeMode, feeValue, base);
+
+  /// Short text for lists: 'Free', '20% off', '5 off' ('' = full fee).
+  String get feeNote {
+    final v = feeValue == feeValue.roundToDouble()
+        ? feeValue.toStringAsFixed(0)
+        : '$feeValue';
+    return feeMode == 'free'
+        ? 'Free'
+        : feeMode == 'percent'
+        ? '$v% off'
+        : feeMode == 'amount'
+        ? '$v off'
+        : '';
+  }
 
   /// For lists and reports: all numbers on one line, '' when there is none.
   String get phoneText =>
       phones.isNotEmpty ? phones.join(' / ') : phone;
 }
+
+/// The monthly fee after a student's discount. mode: '' (none), 'free',
+/// 'percent' (value = % off) or 'amount' (value = money off).
+double feeWithDiscount(Object? mode, Object? value, double base) {
+  final v = value is num
+      ? value.toDouble()
+      : (double.tryParse('${value ?? ''}') ?? 0.0);
+  double r;
+  switch ('${mode ?? ''}') {
+    case 'free':
+      r = 0.0;
+      break;
+    case 'percent':
+      final pc = v < 0 ? 0.0 : (v > 100 ? 100.0 : v);
+      r = base * (100 - pc) / 100;
+      break;
+    case 'amount':
+      r = base - (v < 0 ? 0.0 : v);
+      break;
+    default:
+      r = base;
+  }
+  if (r < 0) r = 0.0;
+  return (r * 100).round() / 100;
+}
+
+double _feeValueOf(Object? v) =>
+    v is num ? v.toDouble() : (double.tryParse('${v ?? ''}') ?? 0.0);
 
 List<String> _phoneList(Object? v, Object? first) {
   final l = v is List
@@ -18288,11 +18344,27 @@ class SchoolService {
     return m == null ? t : '${m[1]}-${m[2] ?? m[3]}';
   }
 
+  /// Class names found in the saved sections (set while importing), so a
+  /// file still matches classes that are no longer in the settings list.
+  static List<String> _extraForms = const [];
+
+  /// Turns the class cell of the file into the class name this school uses.
+  /// "1A", "Form 1", "Grade1" ... -> the saved class whose number is 1
+  /// (whatever it is called: Form1, Grade 1, Class 1 ...).
   static String? _normForm(String raw) {
     final m = RegExp(r'\d+').firstMatch(raw);
     if (m == null) return null;
-    final f = 'Form${int.parse(m[0]!)}';
-    return ExamService.forms.contains(f) ? f : null;
+    final n = int.parse(m[0]!);
+    final all = <String>[...ExamService.forms, ..._extraForms];
+    final t = raw.trim().toLowerCase();
+    for (final f in all) {
+      if (f.toLowerCase() == t) return f; // exact name
+    }
+    for (final f in all) {
+      final fm = RegExp(r'\d+').firstMatch(f);
+      if (fm != null && int.parse(fm[0]!) == n) return f;
+    }
+    return null;
   }
 
   /// Reads a CSV text (comma, semicolon or tab separated).
@@ -18513,6 +18585,10 @@ class SchoolService {
     // 'sectionId|name' -> (student id, has a phone already)
     final existingDocs = <String, ({String id, bool hasPhone})>{};
     // A class that was divided (1A -> 1A-A, 1A-B...): 'form|A|name' -> student
+    _extraForms = {
+      for (final d in secSnap.docs)
+        if ('${d.data()['form'] ?? ''}'.isNotEmpty) '${d.data()['form']}'
+    }.toList();
     final secMeta = <String, ({String form, String name})>{
       for (final d in secSnap.docs)
         d.id: (
@@ -18940,9 +19016,12 @@ class SchoolService {
         'createdAt': FieldValue.serverTimestamp(),
       }));
     }
-    if (writes.isEmpty && skipped == 0 && unchanged == 0) {
-      throw Exception(
-          'No valid rows found. The columns must be: Form, Section, Student name.');
+    if (writes.isEmpty && unchanged == 0) {
+      throw Exception('No students could be read from this file'
+          '${skipped > 0 ? ' ($skipped rows were skipped)' : ''}. '
+          'Each row needs a class like 1A, 2C (or the columns Form, Section, '
+          'Student name). The classes of this school are: '
+          '${ExamService.forms.join(', ')}.');
     }
     // Show what will change and ask before anything is saved.
     if (confirm != null) {
@@ -19015,6 +19094,8 @@ class SchoolService {
             name: d.data()['name'] ?? '',
             sectionId: sectionId,
             studentNo: '${d.data()['studentNo'] ?? ''}'.trim(),
+            feeMode: '${d.data()['feeMode'] ?? ''}',
+            feeValue: _feeValueOf(d.data()['feeValue']),
             createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
     ];
     // the same student saved twice in this section is listed once
@@ -19258,6 +19339,8 @@ Stream<List<StudentInfo>> watchAllStudents() =>
             primarySchool: '${d.data()['primarySchool'] ?? ''}'.trim(),
             emisId: '${d.data()['emisId'] ?? ''}'.trim(),
             certificate: '${d.data()['certificate'] ?? ''}'.trim(),
+            feeMode: '${d.data()['feeMode'] ?? ''}',
+            feeValue: _feeValueOf(d.data()['feeValue']),
             createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
     ]);
 
@@ -23073,6 +23156,8 @@ fee = appSettings.value.monthlyFees[SectionInfo.fromDoc(sec).form] ??
 0.0;
 }
 }
+fee = feeWithDiscount(
+st.data()?['feeMode'], st.data()?['feeValue'], fee);
 } catch (_) {}
 final ids = <String>[widget.studentId];
 try {
@@ -32590,7 +32675,9 @@ final c = status == 2
     : status == 1
 ? Colors.orange.shade700
     : kRed;
-final label = status == 2
+final label = s.feeMode == 'free'
+? 'Free'
+    : status == 2
 ? 'Paid'
     : status == 1
 ? 'Partial'
@@ -32612,8 +32699,10 @@ overflow: TextOverflow.ellipsis,
 style:
 const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600)),
 subtitle: Text(
-'${cls == null ? '' : '$cls · '}Paid ${_money(paid)} of ${_money(fee)}'),
-trailing: Column(
+'${cls == null ? '' : '$cls · '}Paid ${_money(paid)} of ${_money(fee)}'
+'${s.feeNote.isEmpty ? '' : ' · ${s.feeNote}'}'),
+trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+Column(
 mainAxisAlignment: MainAxisAlignment.center,
 crossAxisAlignment: CrossAxisAlignment.end,
 children: [
@@ -32625,18 +32714,141 @@ Text('Due ${_money(bal)}',
 style: const TextStyle(fontSize: 11, color: Colors.black54)),
 ],
 ),
+IconButton(
+tooltip: 'Discount / free',
+visualDensity: VisualDensity.compact,
+icon: Icon(
+s.feeMode.isEmpty ? Icons.sell_outlined : Icons.sell,
+color: s.feeMode.isEmpty ? Colors.black45 : Colors.deepOrange,
+size: 20),
+onPressed: () => _editFeeDiscount(s),
+),
+]),
 ),
 );
+}
+
+/// Makes a student free or gives a discount (percent or an amount off the
+/// monthly fee). Saved on the student, so it counts in every month.
+Future<void> _editFeeDiscount(StudentInfo s) async {
+var mode = s.feeMode;
+final ctl = TextEditingController(
+text: s.feeValue <= 0
+? ''
+    : (s.feeValue == s.feeValue.roundToDouble()
+? s.feeValue.toStringAsFixed(0)
+    : '${s.feeValue}'));
+String? err;
+final res = await showDialog<({String mode, double value})>(
+context: context,
+builder: (ctx) => StatefulBuilder(
+builder: (ctx, setD) => AlertDialog(
+title: Text(s.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+content: SingleChildScrollView(
+child: Column(
+mainAxisSize: MainAxisSize.min,
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+const Text('Monthly fee of this student',
+style: TextStyle(fontWeight: FontWeight.w700)),
+const SizedBox(height: 8),
+Wrap(spacing: 8, runSpacing: 4, children: [
+for (final o in const [
+('', 'Full fee'),
+('free', 'Free'),
+('percent', 'Discount %'),
+('amount', 'Discount amount'),
+])
+ChoiceChip(
+label: Text(o.$2),
+selected: mode == o.$1,
+onSelected: (_) => setD(() {
+mode = o.$1;
+err = null;
+}),
+),
+]),
+if (mode == 'percent' || mode == 'amount') ...[
+const SizedBox(height: 12),
+TextField(
+controller: ctl,
+autofocus: true,
+keyboardType:
+const TextInputType.numberWithOptions(decimal: true),
+decoration: InputDecoration(
+border: const OutlineInputBorder(),
+labelText: mode == 'percent'
+? 'Percent off (1 - 100)'
+    : 'Amount off every month',
+errorText: err,
+),
+),
+],
+if (mode == 'free')
+const Padding(
+padding: EdgeInsets.only(top: 10),
+child: Text('This student pays nothing every month.',
+style: TextStyle(fontSize: 13, color: Colors.black54)),
+),
+],
+),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () {
+if (mode == 'percent' || mode == 'amount') {
+final v = double.tryParse(ctl.text.trim().replaceAll(',', ''));
+if (v == null ||
+v <= 0 ||
+(mode == 'percent' && v > 100)) {
+setD(() => err = mode == 'percent'
+? 'Enter a number from 1 to 100.'
+    : 'Enter an amount bigger than 0.');
+return;
+}
+if (mode == 'percent' && v == 100) {
+Navigator.pop(ctx, (mode: 'free', value: 0.0));
+return;
+}
+Navigator.pop(ctx, (mode: mode, value: v));
+} else {
+Navigator.pop(ctx, (mode: mode, value: 0.0));
+}
+},
+child: const Text('Save')),
+],
+),
+),
+);
+ctl.dispose();
+if (res == null || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await FirebaseFirestore.instance.yearCol('students').doc(s.id).update({
+'feeMode': res.mode.isEmpty ? FieldValue.delete() : res.mode,
+'feeValue': res.mode == 'percent' || res.mode == 'amount'
+? res.value
+    : FieldValue.delete(),
+'updatedBy': FirebaseAuth.instance.currentUser?.uid,
+'updatedAt': FieldValue.serverTimestamp(),
+});
+} catch (e) {
+messenger.showSnackBar(SnackBar(content: Text('Could not save: $e')));
+}
 }
 
 Widget _list(List<SectionInfo> secs, List<StudentInfo> students, List<_Pay> pays,
 {bool all = false}) {
 final secOf = {for (final x in secs) x.id: x};
 // every student pays the fee of the form of his / her own class
-double feeOf(StudentInfo s) =>
-appSettings.value.monthlyFees[secOf[s.sectionId]?.form ?? ''] ?? 0.0;
+double feeOf(StudentInfo s) => s.feeFor(
+appSettings.value.monthlyFees[secOf[s.sectionId]?.form ?? ''] ?? 0.0);
+// a student whose fee is 0 (free) owes nothing
 int statusOf(double paid, double fee) =>
-paid <= 0 ? 0 : (paid >= fee ? 2 : 1);
+(fee <= 0 || paid >= fee) ? 2 : (paid <= 0 ? 0 : 1);
 final rows = [
 for (var i = 0; i < students.length; i++)
 (
@@ -32965,28 +33177,30 @@ final fee = appSettings.value.monthlyFees[sec.form] ?? 0.0;
 final mine = [for (final s in students) if (s.sectionId == sec.id) s]
 ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 var paidN = 0, partialN = 0, unpaidN = 0;
-var coll = 0.0, dsc = 0.0, due = 0.0;
+var coll = 0.0, dsc = 0.0, due = 0.0, expSum = 0.0;
 for (final s in mine) {
+final sfee = s.feeFor(fee); // free / discounted students pay less
+expSum += sfee;
 final t = twins[s.id];
 final other = t != null && t != s.id ? t : null;
 final c = (cash[s.id] ?? 0) + (other == null ? 0 : (cash[other] ?? 0));
 final dd = (disc[s.id] ?? 0) + (other == null ? 0 : (disc[other] ?? 0));
 final settled = c + dd;
-final owed = fee - settled > 0 ? fee - settled : 0.0;
+final owed = sfee - settled > 0 ? sfee - settled : 0.0;
 coll += c;
 dsc += dd;
 due += owed;
-if (settled <= 0) {
-unpaidN++;
-} else if (settled >= fee) {
+if (sfee <= 0 || settled >= sfee) {
 paidN++;
+} else if (settled <= 0) {
+unpaidN++;
 } else {
 partialN++;
 }
 if (owed > 0) owe.add(_FinOwe(s.name, sec.label, s.phoneText, settled, owed));
 }
 rows.add(_FinClassRow(sec.label, mine.length, paidN, partialN, unpaidN, fee,
-fee * mine.length, coll, dsc, due));
+expSum, coll, dsc, due));
 }
 return _FinData(secs, rows, owe);
 }
