@@ -1103,6 +1103,16 @@ Future<void> setUserBranchAdmin(String uid, bool on) async {
   }, SetOptions(merge: true));
 }
 
+/// Makes an existing person the administrator of [id] (moves them to that
+/// school if they were in another one).
+Future<void> assignBranchAdmin(String uid, String id) async {
+  if (!isSystemAdmin || id.isEmpty) return;
+  await FirebaseFirestore.instance.collection('users').doc(uid).set({
+    'branch': id,
+    'branchAdmin': true,
+  }, SetOptions(merge: true));
+}
+
 /// Creates a NEW login for the administrator of a school and assigns it to
 /// that school at once. The signed-in administrator stays signed in (the
 /// account is made through a second Firebase app). null = worked.
@@ -1170,45 +1180,241 @@ Future<String?> createBranchAdmin({
   return null;
 }
 
-Future<String?> _askBranchName(BuildContext context,
-    {required String title, String initial = ''}) async {
-  final ctl = TextEditingController(text: initial);
-  String? err;
-  final out = await showDialog<String>(
-    context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setD) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: ctl,
-          autofocus: true,
-          decoration: InputDecoration(
-              labelText: 'School name',
-              errorText: err,
-              isDense: true,
-              border: const OutlineInputBorder()),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () {
-              final t = ctl.text.trim();
-              if (t.isEmpty) {
-                setD(() => err = 'Enter a name.');
-                return;
-              }
-              Navigator.pop(ctx, t);
-            },
-            child: const Text('Save'),
+/// Edit one school: its name and its administrator(s). The name is returned
+/// when Save is tapped; adding / removing an administrator is saved at once.
+class _EditBranchDialog extends StatefulWidget {
+  final SchoolBranch branch;
+  const _EditBranchDialog(this.branch);
+  @override
+  State<_EditBranchDialog> createState() => _EditBranchDialogState();
+}
+
+class _EditBranchDialogState extends State<_EditBranchDialog> {
+  late final TextEditingController _name =
+  TextEditingController(text: widget.branch.name);
+  String? _nameErr, _msg;
+  bool _msgOk = false;
+  String? _pick; // person chosen in the drop-down
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<void> Function() f, {String? ok}) async {
+    setState(() {
+      _busy = true;
+      _msg = null;
+    });
+    try {
+      await f();
+      if (mounted) {
+        _msg = ok;
+        _msgOk = true;
+      }
+    } catch (e) {
+      if (mounted) {
+        _msg = 'Could not save: $e';
+        _msgOk = false;
+      }
+    }
+    if (mounted) setState(() => _busy = false);
+  }
+
+  Future<void> _newAdmin() async {
+    final done = await showDialog<bool>(
+        context: context,
+        builder: (_) => _AddBranchAdminDialog(initialBranch: widget.branch.id));
+    if (done == true && mounted) {
+      setState(() {
+        _msg = 'Branch admin added.';
+        _msgOk = true;
+      });
+    }
+  }
+
+  String _label(Map<String, dynamic> m) {
+    final n = '${m['name'] ?? ''}'.trim();
+    final e = '${m['email'] ?? ''}'.trim();
+    if (n.isEmpty) return e;
+    return e.isEmpty ? n : '$n · $e';
+  }
+
+  Widget _admins(ColorScheme cs) {
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: FirebaseFirestore.instance.collection('users').snapshots(),
+      builder: (ctx, snap) {
+        if (snap.hasError) {
+          return Text('The people could not be loaded.\n${snap.error}');
+        }
+        if (!snap.hasData) {
+          return const Padding(
+              padding: EdgeInsets.all(12),
+              child: Center(child: CircularProgressIndicator()));
+        }
+        final id = widget.branch.id;
+        final admins = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+        final others = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+        for (final d in snap.data!.docs) {
+          final m = d.data();
+          if (m['rejected'] == true) continue;
+          final role = '${m['role'] ?? 'teacher'}';
+          if (role == 'admin' || role == 'student') continue;
+          if ('${m['branch'] ?? ''}'.trim() == id && m['branchAdmin'] == true) {
+            admins.add(d);
+          } else {
+            others.add(d);
+          }
+        }
+        int byName(QueryDocumentSnapshot<Map<String, dynamic>> a,
+            QueryDocumentSnapshot<Map<String, dynamic>> b) =>
+            _label(a.data()).toLowerCase().compareTo(_label(b.data()).toLowerCase());
+        admins.sort(byName);
+        others.sort(byName);
+        final pick = others.any((d) => d.id == _pick) ? _pick : null;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (admins.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 6),
+                child: Text('No administrator yet.',
+                    style: TextStyle(fontSize: 13, color: Colors.black54)),
+              )
+            else
+              for (final d in admins)
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.admin_panel_settings_outlined,
+                      color: cs.primary),
+                  title: Text(_label(d.data()), overflow: TextOverflow.ellipsis),
+                  trailing: IconButton(
+                    tooltip: 'Remove as administrator',
+                    icon: Icon(Icons.person_remove_outlined,
+                        size: 20, color: cs.error),
+                    onPressed: _busy
+                        ? null
+                        : () => _run(() => setUserBranchAdmin(d.id, false),
+                        ok: 'Administrator removed.'),
+                  ),
+                ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              value: pick,
+              isExpanded: true,
+              hint: const Text('Choose an existing person'),
+              decoration: const InputDecoration(
+                  labelText: 'Add an existing person as administrator',
+                  isDense: true,
+                  border: OutlineInputBorder()),
+              items: [
+                for (final d in others)
+                  DropdownMenuItem(
+                      value: d.id,
+                      child: Text(_label(d.data()),
+                          overflow: TextOverflow.ellipsis)),
+              ],
+              onChanged: (v) => setState(() => _pick = v),
+            ),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              FilledButton.tonal(
+                onPressed: (pick == null || _busy)
+                    ? null
+                    : () {
+                  final uid = pick;
+                  setState(() => _pick = null);
+                  _run(() => assignBranchAdmin(uid, id),
+                      ok: 'Administrator added.');
+                },
+                child: const Text('Make administrator'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _newAdmin,
+                icon: const Icon(Icons.person_add_alt_1, size: 18),
+                label: const Text('New login'),
+              ),
+            ]),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isMain = widget.branch.id.isEmpty;
+    return AlertDialog(
+      title: const Text('Edit school'),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: _name,
+                autofocus: true,
+                decoration: InputDecoration(
+                    labelText: 'School name',
+                    errorText: _nameErr,
+                    isDense: true,
+                    border: const OutlineInputBorder()),
+              ),
+              const SizedBox(height: 18),
+              const Text('School administrator',
+                  style: TextStyle(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 2),
+              if (isMain)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 6),
+                  child: Text(
+                      'The main school is run by the system administrator.',
+                      style: TextStyle(fontSize: 13, color: Colors.black54)),
+                )
+              else ...[
+                const Text(
+                    'A school administrator has full control of this school '
+                        'only (pages, settings, exams, school year, users).',
+                    style: TextStyle(fontSize: 12.5, color: Colors.black54)),
+                const SizedBox(height: 6),
+                _admins(cs),
+              ],
+              if (_msg != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(_msg!,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: _msgOk ? Colors.green.shade700 : cs.error)),
+                ),
+            ],
           ),
-        ],
+        ),
       ),
-    ),
-  );
-  ctl.dispose();
-  return out;
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close')),
+        FilledButton(
+          onPressed: () {
+            final t = _name.text.trim();
+            if (t.isEmpty) {
+              setState(() => _nameErr = 'Enter a name.');
+              return;
+            }
+            Navigator.pop(context, t);
+          },
+          child: const Text('Save'),
+        ),
+      ],
+    );
+  }
 }
 
 /// The "Schools / branches" dialog: switch school, add, rename, remove and
@@ -1223,7 +1429,7 @@ Future<void> showBranchDialog(BuildContext context) async {
   var busy = false;
   void toast(BuildContext c, String t) =>
       ScaffoldMessenger.maybeOf(c)?.showSnackBar(SnackBar(content: Text(t)));
-  await showDialog<void>(
+  final picked = await showDialog<SchoolBranch>(
     context: context,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setD) => AnimatedBuilder(
@@ -1271,12 +1477,13 @@ Future<void> showBranchDialog(BuildContext context) async {
                             : null,
                         trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                           IconButton(
-                            tooltip: 'Rename',
+                            tooltip: 'Edit name and administrator',
                             icon: const Icon(Icons.edit_outlined, size: 20),
                             onPressed: () async {
-                              final n = await _askBranchName(ctx,
-                                  title: 'Rename school', initial: b.name);
-                              if (n == null) return;
+                              final n = await showDialog<String>(
+                                  context: ctx,
+                                  builder: (_) => _EditBranchDialog(b));
+                              if (n == null || n == b.name) return;
                               final e = await renameBranch(b.id, n);
                               if (e != null && ctx.mounted) toast(ctx, e);
                             },
@@ -1317,11 +1524,7 @@ Future<void> showBranchDialog(BuildContext context) async {
                               },
                             ),
                         ]),
-                        onTap: () {
-                          Navigator.pop(ctx);
-                          WidgetsBinding.instance.addPostFrameCallback(
-                                  (_) => switchMyBranch(b.id));
-                        },
+                        onTap: () => Navigator.pop(ctx, b),
                       ),
                     const Divider(height: 24),
                     TextField(
@@ -1394,7 +1597,13 @@ Future<void> showBranchDialog(BuildContext context) async {
       ),
     ),
   );
+  // Let the dialog finish closing before anything is disposed or the school
+  // changes, otherwise widgets that are still animating out get rebuilt.
+  await Future<void>.delayed(const Duration(milliseconds: 400));
   ctl.dispose();
+  if (picked != null && picked.id != activeBranch.value) {
+    await switchMyBranch(picked.id);
+  }
 }
 
 /// Lists every account with a drop-down to choose its school and a tick to
@@ -1618,7 +1827,8 @@ class _BranchPeopleDialogState extends State<_BranchPeopleDialog> {
 
 /// Creates a new login for the administrator of one school.
 class _AddBranchAdminDialog extends StatefulWidget {
-  const _AddBranchAdminDialog();
+  final String? initialBranch;
+  const _AddBranchAdminDialog({this.initialBranch});
   @override
   State<_AddBranchAdminDialog> createState() => _AddBranchAdminDialogState();
 }
@@ -1627,7 +1837,7 @@ class _AddBranchAdminDialogState extends State<_AddBranchAdminDialog> {
   final _name = TextEditingController();
   final _email = TextEditingController();
   final _pw = TextEditingController();
-  String _branch = activeBranch.value; // the open school, when it is not main
+  late String _branch = widget.initialBranch ?? activeBranch.value;
   bool _busy = false, _show = false;
   String? _err;
 
@@ -11733,8 +11943,14 @@ class _HomeScreenState extends State<HomeScreen> {
   void _onSchoolChanged() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _nav.currentState?.popUntil((r) => r.isFirst); // computer / tablet
-      Navigator.of(context).popUntil((r) => r.isFirst); // phone
+      final nested = _nav.currentState;
+      if (nested != null) {
+        nested.popUntil((r) => r.isFirst); // computer / tablet
+      } else {
+        // phone: pages are pushed on the main navigator
+        final root = Navigator.of(context);
+        root.popUntil((r) => r.isFirst || r is! PageRoute);
+      }
       setState(() => _selected = null);
     });
   }
@@ -48761,7 +48977,7 @@ _time[s.$1] == null
 style: const TextStyle(
 fontSize: 13, fontWeight: FontWeight.w700)),
 ),
-_acField(_c[s.$1]!, s.$2
+_acField(_c[s.$1]!, s.$2,
 maxLines: s.$1 == 'reflection' ? 2 : 4),
 ]),
 ),
