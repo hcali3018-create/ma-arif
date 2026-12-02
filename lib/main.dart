@@ -1002,6 +1002,18 @@ Future<String?> removeBranch(String id) async {
   if (!isSystemAdmin || id.isEmpty) return 'This school cannot be removed.';
   try {
     if (activeBranch.value == id) await switchMyBranch('');
+    final db = FirebaseFirestore.instance;
+    final us = await db.collection('users').where('branch', isEqualTo: id).get();
+    for (var i = 0; i < us.docs.length; i += 400) {
+      final b = db.batch();
+      for (final d in us.docs.skip(i).take(400)) {
+        b.update(d.reference, {
+          'branch': FieldValue.delete(),
+          'branchAdmin': FieldValue.delete(),
+        });
+      }
+      await b.commit();
+    }
     final next = [
       for (final b in knownBranches.value)
         if (b.id != id) b
@@ -1019,7 +1031,85 @@ Future<void> setUserBranch(String uid, String id) async {
   if (!isSystemAdmin) return;
   await FirebaseFirestore.instance.collection('users').doc(uid).set({
     'branch': id.isEmpty ? FieldValue.delete() : id,
+    // the main school has the (system) administrator, not a branch admin
+    if (id.isEmpty) 'branchAdmin': FieldValue.delete(),
   }, SetOptions(merge: true));
+}
+
+/// Makes a person the administrator of the school they are assigned to (or
+/// takes it away again).
+Future<void> setUserBranchAdmin(String uid, bool on) async {
+  if (!isSystemAdmin) return;
+  await FirebaseFirestore.instance.collection('users').doc(uid).set({
+    'branchAdmin': on ? true : FieldValue.delete(),
+  }, SetOptions(merge: true));
+}
+
+/// Creates a NEW login for the administrator of a school and assigns it to
+/// that school at once. The signed-in administrator stays signed in (the
+/// account is made through a second Firebase app). null = worked.
+Future<String?> createBranchAdmin({
+  required String branchId,
+  required String name,
+  required String email,
+  required String password,
+}) async {
+  if (!isSystemAdmin) return 'Only the administrator can add a branch admin.';
+  if (!knownBranches.value.any((b) => b.id == branchId)) {
+    return 'Choose the school.';
+  }
+  final nm = name.trim();
+  final em = email.trim().toLowerCase();
+  if (nm.isEmpty) return 'Enter the name.';
+  if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(em)) {
+    return 'Enter a valid e-mail.';
+  }
+  if (password.length < 6) return 'The password needs at least 6 characters.';
+  FirebaseApp app;
+  try {
+    app = Firebase.app('branchAdminCreator');
+  } catch (_) {
+    app = await Firebase.initializeApp(
+        name: 'branchAdminCreator', options: DefaultFirebaseOptions.currentPlatform);
+  }
+  final auth = FirebaseAuth.instanceFor(app: app);
+  UserCredential cred;
+  try {
+    cred = await auth.createUserWithEmailAndPassword(
+        email: em, password: password);
+  } on FirebaseAuthException catch (e) {
+    if (e.code == 'email-already-in-use') {
+      return 'This e-mail already has an account. Find the person in the '
+          'list and tick "Branch admin" instead.';
+    }
+    return e.message ?? e.code;
+  }
+  try {
+    await FirebaseFirestore.instance
+        .collection('users')
+        .doc(cred.user!.uid)
+        .set({
+      'role': 'teacher',
+      'name': nm,
+      'email': em,
+      'branch': branchId,
+      'branchAdmin': true,
+      'approved': true,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  } catch (e) {
+    try {
+      await cred.user!.delete(); // no login without a profile
+    } catch (_) {}
+    try {
+      await auth.signOut();
+    } catch (_) {}
+    return 'Could not save the account: $e';
+  }
+  try {
+    await auth.signOut();
+  } catch (_) {}
+  return null;
 }
 
 Future<String?> _askBranchName(BuildContext context,
@@ -1171,7 +1261,8 @@ Future<void> showBranchDialog(BuildContext context) async {
                         ]),
                         onTap: () {
                           Navigator.pop(ctx);
-                          switchMyBranch(b.id);
+                          WidgetsBinding.instance.addPostFrameCallback(
+                                  (_) => switchMyBranch(b.id));
                         },
                       ),
                     const Divider(height: 24),
@@ -1248,7 +1339,9 @@ Future<void> showBranchDialog(BuildContext context) async {
   ctl.dispose();
 }
 
-/// Lists every account with a drop-down to choose its school.
+/// Lists every account with a drop-down to choose its school and a tick to
+/// make the person the administrator of that school (branch admin). "New
+/// branch admin" creates a new login that is assigned at once.
 class _BranchPeopleDialog extends StatefulWidget {
   const _BranchPeopleDialog();
   @override
@@ -1257,23 +1350,72 @@ class _BranchPeopleDialog extends StatefulWidget {
 
 class _BranchPeopleDialogState extends State<_BranchPeopleDialog> {
   String _q = '';
+  String? _msg;
+  bool _msgOk = false;
+
+  Future<void> _run(Future<void> Function() f) async {
+    try {
+      await f();
+      if (mounted) setState(() => _msg = null);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _msg = 'Could not save: $e';
+          _msgOk = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _newAdmin() async {
+    final ok = await showDialog<bool>(
+        context: context, builder: (_) => const _AddBranchAdminDialog());
+    if (ok == true && mounted) {
+      setState(() {
+        _msg = 'Branch admin added and assigned to the school.';
+        _msgOk = true;
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return AlertDialog(
       title: const Text('People and their school'),
       content: SizedBox(
-        width: 460,
-        height: 440,
+        width: 520,
+        height: 480,
         child: Column(children: [
-          TextField(
-            decoration: const InputDecoration(
-                hintText: 'Search name or email',
-                prefixIcon: Icon(Icons.search),
-                isDense: true,
-                border: OutlineInputBorder()),
-            onChanged: (v) => setState(() => _q = v.trim().toLowerCase()),
-          ),
+          Row(children: [
+            Expanded(
+              child: TextField(
+                decoration: const InputDecoration(
+                    hintText: 'Search name or email',
+                    prefixIcon: Icon(Icons.search),
+                    isDense: true,
+                    border: OutlineInputBorder()),
+                onChanged: (v) => setState(() => _q = v.trim().toLowerCase()),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonalIcon(
+              onPressed: _newAdmin,
+              icon: const Icon(Icons.person_add_alt_1, size: 18),
+              label: const Text('New branch admin'),
+            ),
+          ]),
+          if (_msg != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(_msg!,
+                    style: TextStyle(
+                        fontSize: 12.5,
+                        color: _msgOk ? Colors.green.shade700 : cs.error)),
+              ),
+            ),
           const SizedBox(height: 8),
           Expanded(
             child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
@@ -1306,55 +1448,98 @@ class _BranchPeopleDialogState extends State<_BranchPeopleDialog> {
                     itemCount: docs.length,
                     separatorBuilder: (_, __) => const Divider(height: 1),
                     itemBuilder: (ctx, i) {
+                      final uid = docs[i].id;
                       final m = docs[i].data();
                       final role = '${m['role'] ?? 'teacher'}';
                       final name = '${m['name'] ?? ''}'.trim();
                       final email = '${m['email'] ?? ''}'.trim();
                       final cur = '${m['branch'] ?? ''}'.trim();
                       final value = branches.any((b) => b.id == cur) ? cur : '';
-                      return ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(name.isEmpty ? email : name,
-                            overflow: TextOverflow.ellipsis),
-                        subtitle: Text(
-                            [UserProfile.roleLabel(role), if (name.isNotEmpty) email]
-                                .join(' · '),
-                            overflow: TextOverflow.ellipsis),
-                        trailing: role == 'admin'
-                            ? const Text('All schools',
-                            style: TextStyle(fontSize: 12.5, color: Colors.black54))
-                            : SizedBox(
-                          width: 150,
-                          child: DropdownButton<String>(
-                            isExpanded: true,
-                            isDense: true,
-                            underline: const SizedBox.shrink(),
-                            value: value,
-                            items: [
-                              DropdownMenuItem(
-                                  value: '',
-                                  child: Text(mainSchoolName.value,
-                                      overflow: TextOverflow.ellipsis)),
-                              for (final b in branches)
-                                DropdownMenuItem(
-                                    value: b.id,
-                                    child: Text(b.name,
-                                        overflow: TextOverflow.ellipsis)),
-                            ],
-                            onChanged: (v) async {
-                              try {
-                                await setUserBranch(docs[i].id, v ?? '');
-                              } catch (e) {
-                                if (ctx.mounted) {
-                                  ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
-                                      SnackBar(
-                                          content: Text('Could not save: $e')));
-                                }
-                              }
-                            },
+                      final isBA = m['branchAdmin'] == true && value.isNotEmpty;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: Row(children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(name.isEmpty ? email : name,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w600)),
+                                Text(
+                                    [
+                                      UserProfile.roleLabel(role),
+                                      if (name.isNotEmpty) email
+                                    ].join(' · '),
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 12, color: Colors.black54)),
+                                if (isBA)
+                                  Text('Branch admin',
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: cs.primary)),
+                              ],
+                            ),
                           ),
-                        ),
+                          const SizedBox(width: 8),
+                          if (role == 'admin')
+                            const Text('All schools',
+                                style: TextStyle(
+                                    fontSize: 12.5, color: Colors.black54))
+                          else
+                            SizedBox(
+                              width: 170,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  DropdownButton<String>(
+                                    isExpanded: true,
+                                    isDense: true,
+                                    underline: const SizedBox.shrink(),
+                                    value: value,
+                                    items: [
+                                      DropdownMenuItem(
+                                          value: '',
+                                          child: Text(mainSchoolName.value,
+                                              overflow: TextOverflow.ellipsis)),
+                                      for (final b in branches)
+                                        DropdownMenuItem(
+                                            value: b.id,
+                                            child: Text(b.name,
+                                                overflow: TextOverflow.ellipsis)),
+                                    ],
+                                    onChanged: (v) =>
+                                        _run(() => setUserBranch(uid, v ?? '')),
+                                  ),
+                                  if (role != 'student')
+                                    Row(mainAxisSize: MainAxisSize.min, children: [
+                                      SizedBox(
+                                        width: 28,
+                                        height: 24,
+                                        child: Checkbox(
+                                          visualDensity: VisualDensity.compact,
+                                          value: isBA,
+                                          onChanged: value.isEmpty
+                                              ? null
+                                              : (v) => _run(() =>
+                                              setUserBranchAdmin(uid, v == true)),
+                                        ),
+                                      ),
+                                      Flexible(
+                                        child: Text(
+                                            value.isEmpty
+                                                ? 'Pick a school first'
+                                                : 'Branch admin',
+                                            style: const TextStyle(fontSize: 12.5)),
+                                      ),
+                                    ]),
+                                ],
+                              ),
+                            ),
+                        ]),
                       );
                     },
                   ),
@@ -1368,6 +1553,151 @@ class _BranchPeopleDialogState extends State<_BranchPeopleDialog> {
         TextButton(
             onPressed: () => Navigator.pop(context),
             child: const Text('Close')),
+      ],
+    );
+  }
+}
+
+/// Creates a new login for the administrator of one school.
+class _AddBranchAdminDialog extends StatefulWidget {
+  const _AddBranchAdminDialog();
+  @override
+  State<_AddBranchAdminDialog> createState() => _AddBranchAdminDialogState();
+}
+
+class _AddBranchAdminDialogState extends State<_AddBranchAdminDialog> {
+  final _name = TextEditingController();
+  final _email = TextEditingController();
+  final _pw = TextEditingController();
+  String _branch = activeBranch.value; // the open school, when it is not main
+  bool _busy = false, _show = false;
+  String? _err;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _email.dispose();
+    _pw.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    setState(() {
+      _busy = true;
+      _err = null;
+    });
+    final e = await createBranchAdmin(
+        branchId: _branch,
+        name: _name.text,
+        email: _email.text,
+        password: _pw.text);
+    if (!mounted) return;
+    if (e == null) {
+      Navigator.pop(context, true);
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _err = e;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final branches = knownBranches.value;
+    final value = branches.any((b) => b.id == _branch) ? _branch : null;
+    return AlertDialog(
+      title: const Text('New branch admin'),
+      content: SizedBox(
+        width: 380,
+        child: SingleChildScrollView(
+          child: branches.isEmpty
+              ? const Text('Add a school first, then add its administrator.')
+              : Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                  'Creates a login for the person who runs one school. '
+                      'They see every page of that school only, and cannot '
+                      'switch schools or add schools.',
+                  style: TextStyle(fontSize: 13, color: Colors.black54)),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                value: value,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                    labelText: 'School',
+                    isDense: true,
+                    border: OutlineInputBorder()),
+                items: [
+                  for (final b in branches)
+                    DropdownMenuItem(
+                        value: b.id,
+                        child: Text(b.name, overflow: TextOverflow.ellipsis)),
+                ],
+                onChanged: (v) => setState(() => _branch = v ?? ''),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _name,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(
+                    labelText: 'Full name',
+                    isDense: true,
+                    border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _email,
+                keyboardType: TextInputType.emailAddress,
+                decoration: const InputDecoration(
+                    labelText: 'E-mail (the login)',
+                    isDense: true,
+                    border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _pw,
+                obscureText: !_show,
+                decoration: InputDecoration(
+                  labelText: 'Password (at least 6 characters)',
+                  isDense: true,
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                        _show ? Icons.visibility_off : Icons.visibility,
+                        size: 20),
+                    onPressed: () => setState(() => _show = !_show),
+                  ),
+                ),
+              ),
+              if (_err != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(_err!,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: Theme.of(context).colorScheme.error)),
+                ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: _busy ? null : () => Navigator.pop(context),
+            child: const Text('Cancel')),
+        if (branches.isNotEmpty)
+          FilledButton(
+            onPressed: _busy ? null : _save,
+            child: _busy
+                ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2))
+                : const Text('Create'),
+          ),
       ],
     );
   }
@@ -10369,6 +10699,11 @@ class UserProfile {
   /// Class monitor: the classes (whole classes like 1A) this person takes the
   /// DAILY attendance of. Set by the administrator in Settings > Users.
   final List<String> monitorSections;
+
+  /// Administrator of ONE school (branch): sees every page of that school but
+  /// is not the system administrator (cannot switch schools or years, add
+  /// schools, or see the activity log). Set in Schools > Assign people.
+  final bool branchAdmin;
   const UserProfile({
     required this.uid,
     required this.role,
@@ -10383,6 +10718,7 @@ class UserProfile {
     this.rejected = false,
     this.financeSections = const [],
     this.monitorSections = const [],
+    this.branchAdmin = false,
   });
 
   static const roles = ['admin', 'teacher', 'affairs', 'finance', 'student'];
@@ -10392,9 +10728,10 @@ class UserProfile {
 
   bool get isAdmin => role == 'admin';
 
-  /// Only administrators can open everything. Full access can only be
-  /// given by assigning the Admin account type.
-  bool get fullAccess => role == 'admin';
+  /// Only administrators (and the administrator of a school, inside that
+  /// school) can open everything. Full access can only be given by assigning
+  /// the Admin account type or the Branch admin tick.
+  bool get fullAccess => role == 'admin' || branchAdmin;
 
   List<String> effectiveAccess(AppSettings st) {
     if (fullAccess) return AppPages.all;
@@ -10430,6 +10767,9 @@ class UserProfile {
       pending: m['pendingLogin'] == true,
       approved: m['approved'] != false,
       rejected: m['rejected'] == true,
+      branchAdmin: r != 'student' &&
+          m['branchAdmin'] == true &&
+          '${m['branch'] ?? ''}'.trim().isNotEmpty,
       financeSections: m['financeSections'] is List
           ? [
         for (final e in (m['financeSections'] as List))
@@ -10765,7 +11105,12 @@ class _ScopeGateState extends State<_ScopeGate> {
       }
     }
     if (!_ready) return;
-    if (role == 'student') {
+    if (role != 'student' &&
+        _user?['branchAdmin'] == true &&
+        '${_user?['branch'] ?? ''}'.trim().isNotEmpty) {
+      // administrator of one school: open scope, but NOT the system admin
+      teacherScope.value = const TeacherScope();
+    } else if (role == 'student') {
       teacherScope.value = TeacherScope(
         isStudent: true,
         studentId: _stuWatched,
@@ -11294,27 +11639,22 @@ class _HomeNavObserver extends NavigatorObserver {
 
 class _HomeScreenState extends State<HomeScreen> {
   static const double _wideAt = 900;
-  // A new navigator (and observer) is made for every school, so the open
-  // pages of the old school are dropped and the new school's are fresh.
-  var _nav = GlobalKey<NavigatorState>();
-  late var _observer = _newObserver();
-
-  _HomeNavObserver _newObserver() => _HomeNavObserver((p) {
+  final _nav = GlobalKey<NavigatorState>();
+  late final _HomeNavObserver _observer = _HomeNavObserver((p) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _selected != p) setState(() => _selected = p);
     });
   });
 
   /// The school changed: close the pages that are open (they show the old
-  /// school) and start the page area again. The sidebar, the account and the
-  /// rest of the app stay as they are.
+  /// school); the dashboard re-reads itself (see _dashboard). The sidebar,
+  /// the account and the rest of the app stay as they are.
   void _onSchoolChanged() {
-    if (!mounted) return;
-    Navigator.of(context).popUntil((r) => r.isFirst); // phone pages
-    setState(() {
-      _nav = GlobalKey<NavigatorState>();
-      _observer = _newObserver();
-      _selected = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _nav.currentState?.popUntil((r) => r.isFirst); // computer / tablet
+      Navigator.of(context).popUntil((r) => r.isFirst); // phone
+      setState(() => _selected = null);
     });
   }
   String? _selected; // AppPages.* of the open page (null = dashboard)
@@ -11475,10 +11815,16 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _dashboard(List<_HomeItem> items, bool wide) => KeyedSubtree(
-      key: ValueKey('dash-${activeBranch.value}'),
-      child: _HomeDashboard(
-          items: items, onOpen: (i) => _open(i, wide: wide), wide: wide));
+  Widget _dashboard(List<_HomeItem> items, bool wide) =>
+      ValueListenableBuilder<String>(
+        valueListenable: activeBranch,
+        builder: (_, branch, __) => KeyedSubtree(
+            key: ValueKey('dash-$branch'),
+            child: _HomeDashboard(
+                items: items,
+                onOpen: (i) => _open(i, wide: wide),
+                wide: wide)),
+      );
 
   // ---------- computer / tablet ----------
   Widget _wideShell(List<_HomeItem> items) {
@@ -11563,7 +11909,7 @@ class _BranchSwitchButtonState extends State<_BranchSwitchButton> {
     super.initState();
     loadBranches();
     _meSub = UserProfile.watchMine().listen((p) {
-      if (mounted) setState(() => _admin = p.fullAccess);
+      if (mounted) setState(() => _admin = p.isAdmin);
     }, onError: (_) {});
   }
 
@@ -11641,7 +11987,7 @@ class _YearSwitchButtonState extends State<_YearSwitchButton> {
     super.initState();
     if (baseYear.value.isEmpty) loadYears();
     _meSub = UserProfile.watchMine().listen((p) {
-      if (mounted) setState(() => _admin = p.fullAccess);
+      if (mounted) setState(() => _admin = p.isAdmin);
     }, onError: (_) {});
   }
 
