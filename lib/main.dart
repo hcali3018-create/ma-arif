@@ -414,13 +414,27 @@ ValueNotifier<List<String>>(const []);
 /// '' = the base year.
 final ValueNotifier<String> systemYear = ValueNotifier<String>('');
 
+/// The school year of the main school (settings/years.active). Every other
+/// school keeps its own in branches/<id>/settings/year.
+String _globalActiveYear = '';
+StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _branchYearSub;
+
 /// True when this person picked a year for themselves only (they do not
 /// follow the school's year until they pick it again).
 bool _personalYear = false;
 String _yearUid = '';
 
 /// True only for the administrator. Every system-wide switch checks this.
-bool get isSystemAdmin => teacherScope.value.isAdmin;
+/// The administrator of the whole system: the ONLY person who manages the
+/// schools themselves (add / remove / switch schools, branch admins, the
+/// shared sign-in page).
+bool get isSystemAdmin =>
+    teacherScope.value.isAdmin && !teacherScope.value.isBranchAdmin;
+
+/// The administrator of the school that is open: the system administrator, or
+/// that school's branch admin. Everything that belongs to ONE school (active
+/// exam, released forms, the school's year, settings, users) checks this.
+bool get isSchoolAdmin => teacherScope.value.isAdmin;
 StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _yearSub;
 
 /// The year shown on screen.
@@ -491,7 +505,8 @@ Future<void> loadYears() async {
       ..sort((a, b) => b.compareTo(a));
     baseYear.value = base;
     knownYears.value = list;
-    systemYear.value = '${m['active'] ?? ''}'.trim();
+    _globalActiveYear = '${m['active'] ?? ''}'.trim();
+    if (activeBranch.value.isEmpty) systemYear.value = _globalActiveYear;
   } catch (_) {
     if (baseYear.value.isEmpty) {
       baseYear.value = (await ExamService().getHeading().catchError(
@@ -547,7 +562,8 @@ Future<void> startYearSync() async {
         ..sort((a, c) => c.compareTo(a));
       knownYears.value = l;
     }
-    systemYear.value = '${m['active'] ?? ''}'.trim();
+    _globalActiveYear = '${m['active'] ?? ''}'.trim();
+    if (activeBranch.value.isEmpty) systemYear.value = _globalActiveYear;
     _applySystemYear();
   }, onError: (_) {});
 }
@@ -558,24 +574,33 @@ void _applySystemYear() {
   _openYear(sys.isEmpty || sys == baseYear.value ? '' : sys);
 }
 
-/// Administrator: change the year for the whole school.
+/// Administrator: change the year for the whole school that is open (the
+/// main school, or one branch - each school has its own school year).
 Future<void> setSchoolYear(String year) async {
-  if (!isSystemAdmin) return; // only the administrator
+  if (!isSchoolAdmin) return; // only the administrator
   final y = year.trim();
+  final val = y == baseYear.value ? '' : y;
   _personalYear = false;
-  systemYear.value = y == baseYear.value ? '' : y;
-  _openYear(systemYear.value);
+  systemYear.value = val;
+  _openYear(val);
   try {
-    await FirebaseFirestore.instance.collection('settings').doc('years').set({
-      'base': baseYear.value,
-      'active': y == baseYear.value ? '' : y,
-    }, SetOptions(merge: true));
+    if (activeBranch.value.isEmpty) {
+      _globalActiveYear = val;
+      await FirebaseFirestore.instance.collection('settings').doc('years').set({
+        'base': baseYear.value,
+        'active': val,
+      }, SetOptions(merge: true));
+    } else {
+      await FirebaseFirestore.instance
+          .settingsDoc('year')
+          .set({'active': val}, SetOptions(merge: true));
+    }
   } catch (_) {}
 }
 
 /// Everybody else: look at another year on this screen only.
 void switchMyYear(String year) {
-  if (isSystemAdmin) return; // the administrator uses setSchoolYear
+  if (isSchoolAdmin) return; // the administrator uses setSchoolYear
   final y = year.trim();
   final next = (y == baseYear.value) ? '' : y;
   _personalYear = next != systemYear.value;
@@ -619,7 +644,7 @@ void _openYear(String next) {
 
 /// Adds a new year to the list (and remembers it for everyone).
 Future<void> addYear(String year) async {
-  if (!isSystemAdmin) return; // only the administrator
+  if (!isSchoolAdmin) return; // only the administrator
   final y = year.trim();
   if (!validYearName(y)) return;
   if (!knownYears.value.contains(y)) {
@@ -882,6 +907,7 @@ void resetBranchSession() {
     _clearScopeCaches();
     activeBranch.value = '';
     schoolLogo.restart();
+    _watchBranchYear();
   }
 }
 
@@ -892,6 +918,25 @@ void _openBranch(String next) {
   activeBranch.value = next;
   appSettings.restart();
   schoolLogo.restart();
+  _watchBranchYear();
+}
+
+/// Follows the school year of the school that is open.
+void _watchBranchYear() {
+  _branchYearSub?.cancel();
+  _branchYearSub = null;
+  if (activeBranch.value.isEmpty) {
+    systemYear.value = _globalActiveYear;
+    _applySystemYear();
+    return;
+  }
+  systemYear.value = '';
+  _applySystemYear();
+  _branchYearSub =
+      FirebaseFirestore.instance.settingsDoc('year').snapshots().listen((d) {
+        systemYear.value = '${d.data()?['active'] ?? ''}'.trim();
+        _applySystemYear();
+      }, onError: (_) {});
 }
 
 void _clearScopeCaches() {
@@ -1619,8 +1664,9 @@ class _AddBranchAdminDialogState extends State<_AddBranchAdminDialog> {
             children: [
               const Text(
                   'Creates a login for the person who runs one school. '
-                      'They see every page of that school only, and cannot '
-                      'switch schools or add schools.',
+                      'They are the full administrator of that school (all '
+                      'pages, settings, exams, school year and users) but '
+                      'cannot see other schools or add schools.',
                   style: TextStyle(fontSize: 13, color: Colors.black54)),
               const SizedBox(height: 12),
               DropdownButtonFormField<String>(
@@ -7671,7 +7717,7 @@ class ExamLayoutService {
 /// that exam. The first time, the admin says which exam the papers saved so
 /// far belong to.
 Future<void> switchActiveExam(BuildContext context, String exam) async {
-  if (!isSystemAdmin) {
+  if (!isSchoolAdmin) {
     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
         content: Text('Only the administrator can switch the exam.')));
     return;
@@ -7885,7 +7931,7 @@ class _FormReleasePicker extends StatelessWidget {
 /// Lets the administrator choose which forms see [exam] (results and
 /// attendance) on their student accounts, without switching the active exam.
 Future<void> editReleasedForms(BuildContext context, String exam) async {
-  if (!isSystemAdmin) return; // only the administrator
+  if (!isSchoolAdmin) return; // only the administrator
   final messenger = ScaffoldMessenger.of(context);
   final closed = <String>{...appSettings.value.closedFormsOf(exam)};
   DateTime? relDate = appSettings.value.releaseDateTimeOf(exam);
@@ -10934,8 +10980,13 @@ class TeacherScope {
   /// system (school year, active exam, released forms). Everybody else can
   /// only switch what they see on their own profile.
   final bool isAdmin;
+
+  /// With [isAdmin]: the full administrator of ONE school only (not the
+  /// system administrator).
+  final bool isBranchAdmin;
   const TeacherScope({
     this.isAdmin = false,
+    this.isBranchAdmin = false,
     this.restricted = false,
     this.allSections = false,
     this.subjects = const [],
@@ -11108,8 +11159,9 @@ class _ScopeGateState extends State<_ScopeGate> {
     if (role != 'student' &&
         _user?['branchAdmin'] == true &&
         '${_user?['branch'] ?? ''}'.trim().isNotEmpty) {
-      // administrator of one school: open scope, but NOT the system admin
-      teacherScope.value = const TeacherScope();
+      // full administrator of ONE school (not the system administrator)
+      teacherScope.value =
+      const TeacherScope(isAdmin: true, isBranchAdmin: true);
     } else if (role == 'student') {
       teacherScope.value = TeacherScope(
         isStudent: true,
@@ -11987,7 +12039,7 @@ class _YearSwitchButtonState extends State<_YearSwitchButton> {
     super.initState();
     if (baseYear.value.isEmpty) loadYears();
     _meSub = UserProfile.watchMine().listen((p) {
-      if (mounted) setState(() => _admin = p.isAdmin);
+      if (mounted) setState(() => _admin = p.fullAccess);
     }, onError: (_) {});
   }
 
@@ -17732,7 +17784,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return <(String, List<Widget>)>[
         ('Users', <Widget>[const _PermissionsCard(part: 1)]),
         ('Default access', <Widget>[const _PermissionsCard(part: 2)]),
-        ('Sign up', <Widget>[_signUpCard(s)]),
+        if (isSystemAdmin) ('Sign up', <Widget>[_signUpCard(s)]), // shared sign-in page
       ];
     }
     if (id == 6) {
@@ -20849,7 +20901,7 @@ const Text('Sections'),
 // choose which exam's sections to work with (the sections
 // switch with the exam)
 PopupMenuButton<String>(
-enabled: isSystemAdmin, // only the administrator switches
+enabled: isSchoolAdmin, // only the administrator switches
 tooltip: 'Choose the exam whose sections you want',
 padding: EdgeInsets.zero,
 shape: RoundedRectangleBorder(
@@ -46544,7 +46596,7 @@ Widget build(BuildContext context) => StreamBuilder<UserProfile>(
 stream: UserProfile.watchMine(),
 builder: (context, snap) {
 // the Performance tab is for administrators only
-final admin = snap.data?.isAdmin == true;
+final admin = snap.data?.fullAccess == true;
 return DefaultTabController(
 key: ValueKey(admin),
 length: admin ? 3 : 2,
