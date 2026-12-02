@@ -11294,12 +11294,29 @@ class _HomeNavObserver extends NavigatorObserver {
 
 class _HomeScreenState extends State<HomeScreen> {
   static const double _wideAt = 900;
-  final _nav = GlobalKey<NavigatorState>();
-  late final _HomeNavObserver _observer = _HomeNavObserver((p) {
+  // A new navigator (and observer) is made for every school, so the open
+  // pages of the old school are dropped and the new school's are fresh.
+  var _nav = GlobalKey<NavigatorState>();
+  late var _observer = _newObserver();
+
+  _HomeNavObserver _newObserver() => _HomeNavObserver((p) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _selected != p) setState(() => _selected = p);
     });
   });
+
+  /// The school changed: close the pages that are open (they show the old
+  /// school) and start the page area again. The sidebar, the account and the
+  /// rest of the app stay as they are.
+  void _onSchoolChanged() {
+    if (!mounted) return;
+    Navigator.of(context).popUntil((r) => r.isFirst); // phone pages
+    setState(() {
+      _nav = GlobalKey<NavigatorState>();
+      _observer = _newObserver();
+      _selected = null;
+    });
+  }
   String? _selected; // AppPages.* of the open page (null = dashboard)
   bool _collapsed = false;
 
@@ -11350,7 +11367,14 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    activeBranch.addListener(_onSchoolChanged);
     startBranchSync(); // which school does this person work in?
+  }
+
+  @override
+  void dispose() {
+    activeBranch.removeListener(_onSchoolChanged);
+    super.dispose();
   }
 
   @override
@@ -11451,8 +11475,10 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _dashboard(List<_HomeItem> items, bool wide) => _HomeDashboard(
-      items: items, onOpen: (i) => _open(i, wide: wide), wide: wide);
+  Widget _dashboard(List<_HomeItem> items, bool wide) => KeyedSubtree(
+      key: ValueKey('dash-${activeBranch.value}'),
+      child: _HomeDashboard(
+          items: items, onOpen: (i) => _open(i, wide: wide), wide: wide));
 
   // ---------- computer / tablet ----------
   Widget _wideShell(List<_HomeItem> items) {
@@ -13841,7 +13867,6 @@ class SchoolLogoController extends ValueNotifier<SchoolLogo> {
   void restart() {
     _sub?.cancel();
     _sub = null;
-    value = const SchoolLogo();
     start();
   }
 
@@ -14829,9 +14854,8 @@ class AppSettingsController extends ValueNotifier<AppSettings> {
   void restart() {
     _sub?.cancel();
     _sub = null;
-    ExamService.resetLists();
-    value = const AppSettings();
-    appName.value = kDefaultAppName;
+    // nothing is blanked: the new school's settings replace the old ones as
+    // soon as they arrive, so the menu never flashes
     if (FirebaseAuth.instance.currentUser != null) start();
   }
 
@@ -42635,22 +42659,19 @@ const MaarifApp({super.key});
 @override
 Widget build(BuildContext context) {
 return ValueListenableBuilder<String>(
-valueListenable: activeBranch,
-builder: (_, branch, __) => ValueListenableBuilder<String>(
 valueListenable: activeYear,
 builder: (_, year, __) => ValueListenableBuilder<String>(
 valueListenable: appName,
-builder: (_, name, __) => _buildApp(name, year, branch),
-),
+builder: (_, name, __) => _buildApp(name, year),
 ),
 );
 }
 
-Widget _buildApp(String name, String year, String branch) {
+Widget _buildApp(String name, String year) {
 return MaterialApp(
 // A new key on the whole app throws away every screen (and its cached
 // streams) so everything reloads from the year that was picked.
-key: ValueKey('branch-$branch-year-$year'),
+key: ValueKey('year-$year'),
 title: name,
 debugShowCheckedModeBanner: false,
 theme: ThemeData(
