@@ -462,6 +462,14 @@ extension YearScope on FirebaseFirestore {
     return collection('years').doc(y).collection(name);
   }
 
+  /// The teachers / staff of the school that is open (teachers for the main
+  /// school, branches/<id>/teachers for any other).
+  CollectionReference<Map<String, dynamic>> get teachersCol {
+    final b = activeBranch.value;
+    if (b.isEmpty) return collection('teachers');
+    return collection('branches').doc(b).collection('teachers');
+  }
+
   /// A settings document that belongs to one school (settings/<name> for the
   /// main school, branches/<id>/settings/<name> for any other).
   DocumentReference<Map<String, dynamic>> settingsDoc(String name) {
@@ -1080,6 +1088,11 @@ Future<void> setUserBranch(String uid, String id) async {
     if (id.isEmpty) 'branchAdmin': FieldValue.delete(),
   }, SetOptions(merge: true));
 }
+
+/// True when this account belongs to the school that is open (accounts that
+/// were never assigned to a school belong to the main school).
+bool _userInOpenSchool(Map<String, dynamic> m) =>
+    '${m['branch'] ?? ''}'.trim() == activeBranch.value;
 
 /// Makes a person the administrator of the school they are assigned to (or
 /// takes it away again).
@@ -11092,7 +11105,22 @@ class _ScopeGateState extends State<_ScopeGate> {
       _userDone = true;
       _update();
     });
-    _teacherSub = db.collection('teachers').doc(uid).snapshots().listen((d) async {
+    _watchTeacher();
+    activeBranch.addListener(_onBranchChanged);
+  }
+
+  // The teacher record lives in the school the person works in, which is only
+  // known a moment after sign-in (and changes if an administrator switches).
+  void _onBranchChanged() {
+    _teacherSub?.cancel();
+    _watchTeacher();
+  }
+
+  void _watchTeacher() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    final db = FirebaseFirestore.instance;
+    _teacherSub = db.teachersCol.doc(uid).snapshots().listen((d) async {
       _teacher = d.data();
       if (_teacher == null) {
         // Added by the administrator: the record has its own id, so find it
@@ -11198,6 +11226,7 @@ class _ScopeGateState extends State<_ScopeGate> {
 
   @override
   void dispose() {
+    activeBranch.removeListener(_onBranchChanged);
     _userSub?.cancel();
     _teacherSub?.cancel();
     _stuSub?.cancel();
@@ -15400,7 +15429,7 @@ class SchoolListsService {
     for (final col in ['teachers', 'users']) {
       QuerySnapshot<Map<String, dynamic>> snap;
       try {
-        snap = await _db.collection(col).get();
+        snap = await (col == 'teachers' ? _db.teachersCol : _db.collection(col)).get();
       } catch (_) {
         if (col == 'teachers') rethrow;
         continue;
@@ -17872,7 +17901,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       stream: _waiting,
       builder: (context, snap) => _catTile(c,
           selected: selected,
-          badge: snap.hasError ? 0 : (snap.data?.docs.length ?? 0),
+          badge: snap.hasError
+              ? 0
+              : (snap.data?.docs
+              .where((d) => _userInOpenSchool(d.data()))
+              .length ??
+              0),
           onTap: tap),
     );
   }
@@ -18682,6 +18716,7 @@ class StudentAccounts {
         'email': email,
         'phone': phone,
         'studentId': id,
+        if (activeBranch.value.isNotEmpty) 'branch': activeBranch.value,
         if (form.isNotEmpty) 'form': form,
         'createdAt': FieldValue.serverTimestamp(),
       });
@@ -38785,7 +38820,7 @@ return;
 final items = <_Reminder>[];
 try {
 final q =
-await FirebaseFirestore.instance.collection('teachers').get();
+await FirebaseFirestore.instance.teachersCol.get();
 for (final d in q.docs) {
 final t = TeacherInfo.fromDoc(d);
 if (!t.isTeaching) continue;
@@ -42754,7 +42789,7 @@ await FirebaseFirestore.instance
 } catch (_) {}
 try {
 await FirebaseFirestore.instance
-    .collection('teachers')
+    .teachersCol
     .doc(uid)
     .delete();
 } catch (_) {}
@@ -43541,7 +43576,7 @@ Future<void> syncTeacher() async {
 if (_student || oldEmail.isEmpty) return;
 try {
 final t = await db
-    .collection('teachers')
+    .teachersCol
     .where('email', isEqualTo: oldEmail.toLowerCase())
     .get();
 for (final d in t.docs) {
@@ -43893,7 +43928,7 @@ if (ok != true || !context.mounted) return;
 await _run(context, () async {
 final db = FirebaseFirestore.instance;
 await db.collection('users').doc(u.uid).delete();
-if (rec != null) await db.collection('teachers').doc(rec.id).delete();
+if (rec != null) await db.teachersCol.doc(rec.id).delete();
 if (u.role == 'student' && u.studentId.isNotEmpty) {
 try {
 // free the student record so it can be linked again
@@ -44148,8 +44183,12 @@ padding: EdgeInsets.all(12),
 child: Center(child: CircularProgressIndicator()),
 );
 }
-final accounts =
-snap.data!.docs.map(UserProfile.fromDoc).toList();
+// only the people of THIS school (a branch never sees the users of
+// another school; the main school only its own)
+final accounts = snap.data!.docs
+    .where((d) => _userInOpenSchool(d.data()))
+    .map(UserProfile.fromDoc)
+    .toList();
 // Everybody in Teachers must be here too: a teacher /
 // staff member without an account yet is listed as
 // "not signed in yet" (set up now, linked at the first
@@ -44681,7 +44720,7 @@ allSections: m['allSections'] == true,
 /// The teacher record whose saved email is [email] (case-insensitive for
 /// emails saved in lower case), or null.
 Future<TeacherInfo?> findTeacherByEmail(String email) async {
-final col = FirebaseFirestore.instance.collection('teachers');
+final col = FirebaseFirestore.instance.teachersCol;
 final e = email.trim();
 for (final v in {e.toLowerCase(), e}) {
 final q = await col.where('email', isEqualTo: v).limit(1).get();
@@ -44696,7 +44735,7 @@ return null;
 Future<String?> userUidOfTeacher(String teacherId) async {
 final db = FirebaseFirestore.instance;
 final users = db.collection('users');
-final t = await db.collection('teachers').doc(teacherId).get();
+final t = await db.teachersCol.doc(teacherId).get();
 if (t.exists) {
 final mail = TeacherInfo.fromDoc(t).email.trim();
 for (final v in {mail.toLowerCase(), mail}) {
@@ -44966,7 +45005,7 @@ final u = FirebaseAuth.instance.currentUser;
 if (u == null) return null;
 try {
 final d = await FirebaseFirestore.instance
-    .collection('teachers')
+    .teachersCol
     .doc(u.uid)
     .get();
 if (d.exists) return TeacherInfo.fromDoc(d);
@@ -45107,7 +45146,8 @@ UserAvatar(uid: user?.uid ?? '', name: name, radius: 16),
 }
 
 class TeacherService {
-final _col = FirebaseFirestore.instance.collection('teachers');
+CollectionReference<Map<String, dynamic>> get _col =>
+FirebaseFirestore.instance.teachersCol;
 
 Stream<List<TeacherInfo>> watch() => _col.snapshots().map((s) {
 final l = s.docs.map(TeacherInfo.fromDoc).toList();
@@ -45147,6 +45187,7 @@ await users.doc(id).set({
 'role': 'teacher',
 'name': name,
 'email': email,
+if (activeBranch.value.isNotEmpty) 'branch': activeBranch.value,
 'pendingLogin': true,
 'createdAt': FieldValue.serverTimestamp(),
 });
@@ -45184,6 +45225,7 @@ batch.set(db.collection('users').doc(t.id), {
 'role': 'teacher',
 'name': t.name.trim(),
 'email': t.email.trim().toLowerCase(),
+if (activeBranch.value.isNotEmpty) 'branch': activeBranch.value,
 'pendingLogin': true,
 'createdAt': FieldValue.serverTimestamp(),
 });
@@ -48719,7 +48761,7 @@ _time[s.$1] == null
 style: const TextStyle(
 fontSize: 13, fontWeight: FontWeight.w700)),
 ),
-_acField(_c[s.$1]!, s.$2,
+_acField(_c[s.$1]!, s.$2
 maxLines: s.$1 == 'reflection' ? 2 : 4),
 ]),
 ),
