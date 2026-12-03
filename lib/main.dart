@@ -805,6 +805,7 @@ final ValueNotifier<bool> branchReady = ValueNotifier<bool>(false);
 String _branchUid = '';
 bool _meAdmin = false;
 String _meBranch = ''; // the school an administrator assigned to this person
+String _adoptedBranch = ''; // school taken from the person's teacher record
 String _meViewBranch = ''; // the school an administrator is looking at
 StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _branchListSub;
 StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _myBranchSub;
@@ -852,6 +853,30 @@ void _resolveBranch() {
   _openBranch(knownBranches.value.any((b) => b.id == want) ? want : '');
 }
 
+/// A teacher / staff account that has no school saved yet (never assigned by
+/// an administrator) takes the school its teacher record was added to, so the
+/// person opens the right school on every device.
+Future<void> _adoptBranchFromTeacherRecord(
+    String uid, Map<String, dynamic>? m) async {
+  if (m == null || m.containsKey('branch')) return;
+  final role = '${m['role'] ?? 'teacher'}';
+  if (role == 'admin' || role == 'student') return;
+  final mail = '${m['email'] ?? FirebaseAuth.instance.currentUser?.email ?? ''}'
+      .trim();
+  if (mail.isEmpty) return;
+  final found = await findTeacherByEmailAnywhere(mail);
+  final id = found?.$2 ?? '';
+  if (id.isEmpty) return;
+  _adoptedBranch = id;
+  _meBranch = id;
+  try {
+    await FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .set({'branch': id}, SetOptions(merge: true));
+  } catch (_) {} // not allowed to save: it still works for this session
+}
+
 /// Called when the home screen opens. Finds the school of the signed-in
 /// person and keeps following the list of schools and the person's own
 /// assignment live.
@@ -868,6 +893,11 @@ Future<void> startBranchSync() async {
     _meAdmin = m == null || m['role'] == 'admin';
     _meBranch = '${m?['branch'] ?? ''}'.trim();
     _meViewBranch = '${m?['viewBranch'] ?? ''}'.trim();
+    if (!_meAdmin && _meBranch.isEmpty) {
+      try {
+        await _adoptBranchFromTeacherRecord(uid, m);
+      } catch (_) {}
+    }
     _resolveBranch();
   } catch (_) {
     // could not be read: stay in the main school
@@ -892,6 +922,11 @@ Future<void> startBranchSync() async {
     final m = d.data();
     _meAdmin = m == null || m['role'] == 'admin';
     _meBranch = '${m?['branch'] ?? ''}'.trim();
+    if (_meBranch.isEmpty &&
+        _adoptedBranch.isNotEmpty &&
+        !(m?.containsKey('branch') ?? false)) {
+      _meBranch = _adoptedBranch;
+    }
     // an administrator's own choice is kept locally once it is made
     if (m != null && _meViewBranch.isEmpty) {
       _meViewBranch = '${m['viewBranch'] ?? ''}'.trim();
@@ -909,6 +944,7 @@ void resetBranchSession() {
   _branchUid = '';
   _meAdmin = false;
   _meBranch = '';
+  _adoptedBranch = '';
   _meViewBranch = '';
   branchReady.value = false;
   if (activeBranch.value.isNotEmpty) {
@@ -1083,7 +1119,8 @@ Future<String?> removeBranch(String id) async {
 Future<void> setUserBranch(String uid, String id) async {
   if (!isSystemAdmin) return;
   await FirebaseFirestore.instance.collection('users').doc(uid).set({
-    'branch': id.isEmpty ? FieldValue.delete() : id,
+    // '' = the main school (kept, so it is not mistaken for "never assigned")
+    'branch': id,
     // the main school has the (system) administrator, not a branch admin
     if (id.isEmpty) 'branchAdmin': FieldValue.delete(),
   }, SetOptions(merge: true));
