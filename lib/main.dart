@@ -48997,7 +48997,7 @@ _tables(), _period,
 title: 'LESSON PLAN'),
 ),
 ]),
-if (_generated)s
+if (_generated)
 for (final s in _sections)
 Padding(
 padding: const EdgeInsets.only(top: 12),
