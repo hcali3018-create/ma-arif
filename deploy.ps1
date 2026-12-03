@@ -31,11 +31,14 @@ vercel link --yes --project ma-arif
 vercel deploy --prod --yes
 Pop-Location
 
-Write-Host "6/6 Checking the LIVE site..."
+Write-Host "6/6 Checking the LIVE site (exact comparison)..."
 Start-Sleep -Seconds 8
-$live = (Invoke-WebRequest "https://ma-arif.vercel.app/main.dart.js?cb=$(Get-Random)" -UseBasicParsing).Content
-if ($live.Contains($marker)) {
-  Write-Host "DONE: the live site has the newest code. Open it in Incognito (Ctrl+Shift+N)." -ForegroundColor Green
+Invoke-WebRequest "https://ma-arif.vercel.app/main.dart.js?cb=$(Get-Random)" -UseBasicParsing -OutFile "live.js"
+$a = (Get-FileHash "live.js").Hash
+$b = (Get-FileHash "build\web\main.dart.js").Hash
+Remove-Item "live.js" -ErrorAction SilentlyContinue
+if ($a -eq $b) {
+  Write-Host "DONE: the live site is identical to your new build. Open it in Incognito (Ctrl+Shift+N)." -ForegroundColor Green
 } else {
-  Write-Host "PROBLEM: the live site is still old. Send me everything printed above." -ForegroundColor Red
+  Write-Host "PROBLEM: the live site differs from your build. Send me everything printed above." -ForegroundColor Red
 }
