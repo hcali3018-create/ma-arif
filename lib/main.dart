@@ -33981,14 +33981,14 @@ FilledButton(onPressed: _submit, child: const Text('Save')),
 /// Monthly school fees: choose a section and a month, see who has paid, and
 /// record payments. Fees per form and the payment methods are set in
 /// Settings > Finance. Payments are saved in the `payments` collection.
-class FinanceScreen extends StatefulWidget {
-const FinanceScreen({super.key});
+class _IncomeScreen extends StatefulWidget {
+const _IncomeScreen();
 
 @override
-State<FinanceScreen> createState() => _FinanceScreenState();
+State<_IncomeScreen> createState() => _FinanceScreenState();
 }
 
-class _FinanceScreenState extends State<FinanceScreen> {
+class _FinanceScreenState extends State<_IncomeScreen> {
 final _service = SchoolService();
 late final Stream<List<SectionInfo>> _secStream = _service.watchSections();
 final _col = FirebaseFirestore.instance.yearCol('payments');
@@ -34724,7 +34724,7 @@ return _list([sec], students, ps.data!);
 @override
 Widget build(BuildContext context) => Scaffold(
 appBar: AppBar(
-title: const Text('Finance'),
+title: const Text('Income'),
 actions: [
 _BarAction(
 label: 'Report',
@@ -34773,6 +34773,488 @@ Expanded(child: _body(secs)),
 ),
 ),
 );
+}
+
+
+// ======================= FINANCE: INCOME + EXPENSES =======================
+
+/// The Finance tab: two pages, Income (monthly school fees) and Expenses.
+class FinanceScreen extends StatefulWidget {
+const FinanceScreen({super.key});
+
+@override
+State<FinanceScreen> createState() => _FinanceHomeState();
+}
+
+class _FinanceHomeState extends State<FinanceScreen> {
+int _page = 0;
+
+@override
+Widget build(BuildContext context) => Scaffold(
+body: IndexedStack(
+index: _page,
+children: const [_IncomeScreen(), ExpensesScreen()],
+),
+bottomNavigationBar: NavigationBar(
+selectedIndex: _page,
+onDestinationSelected: (v) => setState(() => _page = v),
+destinations: const [
+NavigationDestination(
+icon: Icon(Icons.trending_up), label: 'Income'),
+NavigationDestination(
+icon: Icon(Icons.trending_down), label: 'Expenses'),
+],
+),
+);
+}
+
+const _expenseCategories = [
+'Salaries',
+'Utilities',
+'Supplies',
+'Maintenance',
+'Transport',
+'Other',
+];
+
+/// One expense (Firestore: expenses/{id}). `date` is the day it was paid.
+class _Exp {
+final String id, title, category, method, note, date;
+final double amount;
+const _Exp(this.id, this.title, this.category, this.method, this.note,
+this.date, this.amount);
+
+factory _Exp.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
+final m = d.data() ?? {};
+final a = m['amount'];
+return _Exp(
+d.id,
+'${m['title'] ?? ''}',
+'${m['category'] ?? 'Other'}',
+'${m['method'] ?? ''}',
+'${m['note'] ?? ''}',
+'${m['date'] ?? ''}',
+a is num ? a.toDouble() : 0.0,
+);
+}
+}
+
+/// Everything the school spends: add, edit and delete expenses per month and
+/// see the balance (fees received minus expenses).
+class ExpensesScreen extends StatefulWidget {
+const ExpensesScreen({super.key});
+
+@override
+State<ExpensesScreen> createState() => _ExpensesScreenState();
+}
+
+class _ExpensesScreenState extends State<ExpensesScreen> {
+final _col = FirebaseFirestore.instance.yearCol('expenses');
+final _payCol = FirebaseFirestore.instance.yearCol('payments');
+DateTime _month = DateTime(DateTime.now().year, DateTime.now().month);
+String _category = ''; // '' = every category
+late Stream<List<_Exp>> _expStream = _watchExp();
+late Stream<double> _incomeStream = _watchIncome();
+
+static final _day = DateFormat('yyyy-MM-dd');
+String get _from => _day.format(DateTime(_month.year, _month.month, 1));
+String get _to => _day.format(DateTime(_month.year, _month.month + 1, 1));
+String get _monthLabel => DateFormat('MMMM yyyy').format(_month);
+
+Stream<List<_Exp>> _watchExp() => _col
+    .where('date', isGreaterThanOrEqualTo: _from)
+    .where('date', isLessThan: _to)
+    .snapshots()
+    .map((q) {
+final l = [for (final d in q.docs) _Exp.fromDoc(d)];
+l.sort((a, b) => b.date.compareTo(a.date));
+return l;
+}).asBroadcastStream();
+
+/// Fees actually received in this month (by the day the money came in).
+Stream<double> _watchIncome() => _payCol
+    .where('date', isGreaterThanOrEqualTo: _from)
+    .where('date', isLessThan: _to)
+    .snapshots()
+    .map((q) => q.docs.fold<double>(0, (t, d) {
+final a = d.data()['amount'];
+return t + (a is num ? a.toDouble() : 0.0);
+})).asBroadcastStream();
+
+void _setMonth(DateTime m) => setState(() {
+_month = DateTime(m.year, m.month);
+_expStream = _watchExp();
+_incomeStream = _watchIncome();
+});
+
+Future<void> _pickMonth() async {
+final d = await showDatePicker(
+context: context,
+initialDate: _month,
+firstDate: DateTime(2020),
+lastDate: DateTime(DateTime.now().year + 2, 12, 31),
+);
+if (d != null) _setMonth(d);
+}
+
+Future<void> _edit([_Exp? e]) async {
+final r = await showDialog<Map<String, dynamic>>(
+context: context,
+builder: (_) => _ExpenseDialog(existing: e),
+);
+if (r == null || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+final data = {
+...r,
+'updatedBy': FirebaseAuth.instance.currentUser?.uid,
+'updatedAt': FieldValue.serverTimestamp(),
+};
+final Future<void> save;
+if (e == null) {
+save = _col.doc().set({
+...data,
+'createdBy': FirebaseAuth.instance.currentUser?.uid,
+'createdAt': FieldValue.serverTimestamp(),
+});
+} else {
+save = _col.doc(e.id).update(data);
+}
+await save.timeout(const Duration(seconds: 30), onTimeout: () {
+throw Exception('Saving timed out. Check the internet connection.');
+});
+messenger.showSnackBar(
+SnackBar(content: Text(e == null ? 'Expense saved' : 'Expense updated')));
+} catch (err) {
+messenger.showSnackBar(SnackBar(
+content: Text(
+'Could not save: ${'$err'.replaceFirst('Exception: ', '')}')));
+}
+}
+
+Future<void> _delete(_Exp e) async {
+final ok = await showDialog<bool>(
+context: context,
+builder: (c) => AlertDialog(
+title: const Text('Delete expense?'),
+content: Text('${e.title} (${_money(e.amount)}) will be removed.'),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(c, false),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () => Navigator.pop(c, true),
+child: const Text('Delete')),
+],
+),
+);
+if (ok != true || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await _col.doc(e.id).delete();
+} catch (err) {
+messenger.showSnackBar(SnackBar(content: Text('Could not delete: $err')));
+}
+}
+
+Widget _stat(String label, String value, Color color) => Expanded(
+child: Column(children: [
+Text(value,
+style: TextStyle(
+fontSize: 16, fontWeight: FontWeight.w800, color: color)),
+const SizedBox(height: 2),
+Text(label, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+]),
+);
+
+@override
+Widget build(BuildContext context) => Scaffold(
+appBar: AppBar(title: const Text('Expenses')),
+floatingActionButton: FloatingActionButton.extended(
+onPressed: () => _edit(),
+icon: const Icon(Icons.add),
+label: const Text('Add expense'),
+),
+body: Align(
+alignment: Alignment.topCenter,
+child: ConstrainedBox(
+constraints: const BoxConstraints(maxWidth: 720),
+child: StreamBuilder<List<_Exp>>(
+stream: _expStream,
+builder: (context, snap) {
+if (snap.hasError) {
+return Padding(
+padding: const EdgeInsets.all(16),
+child: Text('Could not load expenses: ${snap.error}',
+style: const TextStyle(color: kRed)),
+);
+}
+if (!snap.hasData) {
+return const Center(child: CircularProgressIndicator());
+}
+final all = snap.data!;
+final total = all.fold<double>(0, (t, e) => t + e.amount);
+final byCat = <String, double>{};
+for (final e in all) {
+byCat[e.category] = (byCat[e.category] ?? 0) + e.amount;
+}
+final shown = _category.isEmpty
+? all
+    : [for (final e in all) if (e.category == _category) e];
+return ListView(
+padding: const EdgeInsets.fromLTRB(12, 8, 12, 90),
+children: [
+Row(children: [
+IconButton(
+onPressed: () => _setMonth(
+DateTime(_month.year, _month.month - 1)),
+icon: const Icon(Icons.chevron_left)),
+Expanded(
+child: TextButton.icon(
+onPressed: _pickMonth,
+icon: const Icon(Icons.calendar_month),
+label: Text(_monthLabel,
+style: const TextStyle(
+fontSize: 16, fontWeight: FontWeight.w700)),
+),
+),
+IconButton(
+onPressed: () => _setMonth(
+DateTime(_month.year, _month.month + 1)),
+icon: const Icon(Icons.chevron_right)),
+]),
+Card(
+child: Padding(
+padding: const EdgeInsets.symmetric(vertical: 14),
+child: StreamBuilder<double>(
+stream: _incomeStream,
+builder: (context, inc) {
+final income = inc.data ?? 0.0;
+final bal = income - total;
+return Row(children: [
+_stat('Income', _money(income), kGreen),
+_stat('Expenses', _money(total), kRed),
+_stat('Balance', _money(bal),
+bal >= 0 ? kGreen : kRed),
+]);
+},
+),
+),
+),
+if (byCat.isNotEmpty)
+Padding(
+padding: const EdgeInsets.symmetric(vertical: 6),
+child: Wrap(spacing: 6, runSpacing: 6, children: [
+ChoiceChip(
+label: Text('All (${all.length})'),
+selected: _category.isEmpty,
+onSelected: (_) => setState(() => _category = ''),
+),
+for (final c in byCat.entries)
+ChoiceChip(
+label: Text('${c.key} · ${_money(c.value)}'),
+selected: _category == c.key,
+onSelected: (_) => setState(() =>
+_category = _category == c.key ? '' : c.key),
+),
+]),
+),
+if (shown.isEmpty)
+const Padding(
+padding: EdgeInsets.all(32),
+child: Center(
+child: Text('No expenses recorded for this month.',
+style: TextStyle(color: Colors.black54))),
+),
+for (final e in shown)
+Card(
+child: ListTile(
+onTap: () => _edit(e),
+title: Text(e.title,
+style:
+const TextStyle(fontWeight: FontWeight.w700)),
+subtitle: Text([
+e.category,
+e.date,
+if (e.method.isNotEmpty) e.method,
+if (e.note.isNotEmpty) e.note,
+].join(' · ')),
+trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+Text(_money(e.amount),
+style: const TextStyle(
+fontWeight: FontWeight.w800, color: kRed)),
+PopupMenuButton<String>(
+onSelected: (v) =>
+v == 'edit' ? _edit(e) : _delete(e),
+itemBuilder: (_) => const [
+PopupMenuItem(value: 'edit', child: Text('Edit')),
+PopupMenuItem(
+value: 'delete', child: Text('Delete')),
+],
+),
+]),
+),
+),
+],
+);
+},
+),
+),
+),
+);
+}
+
+/// Add / edit one expense. Pops with the data to save, or null.
+class _ExpenseDialog extends StatefulWidget {
+final _Exp? existing;
+const _ExpenseDialog({this.existing});
+
+@override
+State<_ExpenseDialog> createState() => _ExpenseDialogState();
+}
+
+class _ExpenseDialogState extends State<_ExpenseDialog> {
+late final _title = TextEditingController(text: widget.existing?.title ?? '');
+late final _amount = TextEditingController(
+text: widget.existing == null
+? ''
+    : NumberFormat('0.##').format(widget.existing!.amount));
+late final _note = TextEditingController(text: widget.existing?.note ?? '');
+late String _cat = _expenseCategories.contains(widget.existing?.category)
+? widget.existing!.category
+    : (widget.existing == null ? _expenseCategories.first : 'Other');
+late String _method = widget.existing?.method ?? '';
+late DateTime _date = DateTime.tryParse(widget.existing?.date ?? '') ??
+DateTime.now();
+String? _error;
+
+@override
+void dispose() {
+_title.dispose();
+_amount.dispose();
+_note.dispose();
+super.dispose();
+}
+
+void _submit() {
+final title = _title.text.trim();
+final amount = double.tryParse(_amount.text.trim().replaceAll(',', ''));
+if (title.isEmpty) {
+setState(() => _error = 'Write what the money was spent on.');
+return;
+}
+if (amount == null || amount <= 0) {
+setState(() => _error = 'Enter an amount greater than 0.');
+return;
+}
+Navigator.pop(context, {
+'title': title,
+'category': _cat,
+'amount': amount,
+'method': _method,
+'date': DateFormat('yyyy-MM-dd').format(_date),
+'month': DateFormat('yyyy-MM').format(_date),
+'note': _note.text.trim(),
+});
+}
+
+@override
+Widget build(BuildContext context) {
+final methods = appSettings.value.paymentMethods.isEmpty
+? const ['Cash']
+    : appSettings.value.paymentMethods;
+final methodItems = {...methods, if (_method.isNotEmpty) _method}.toList();
+return AlertDialog(
+title: Text(widget.existing == null ? 'Add expense' : 'Edit expense'),
+content: SizedBox(
+width: 420,
+child: SingleChildScrollView(
+child: Column(mainAxisSize: MainAxisSize.min, children: [
+TextField(
+controller: _title,
+textCapitalization: TextCapitalization.sentences,
+decoration: const InputDecoration(
+labelText: 'Description',
+border: OutlineInputBorder(),
+isDense: true),
+),
+const SizedBox(height: 10),
+TextField(
+controller: _amount,
+keyboardType:
+const TextInputType.numberWithOptions(decimal: true),
+decoration: InputDecoration(
+labelText: 'Amount',
+prefixText: appSettings.value.currency.trim().isEmpty
+? null
+    : '${appSettings.value.currency.trim()} ',
+border: const OutlineInputBorder(),
+isDense: true),
+),
+const SizedBox(height: 10),
+DropdownButtonFormField<String>(
+value: _cat,
+decoration: const InputDecoration(
+labelText: 'Category',
+border: OutlineInputBorder(),
+isDense: true),
+items: [
+for (final c in _expenseCategories)
+DropdownMenuItem(value: c, child: Text(c)),
+if (!_expenseCategories.contains(_cat))
+DropdownMenuItem(value: _cat, child: Text(_cat)),
+],
+onChanged: (v) => setState(() => _cat = v ?? _cat),
+),
+const SizedBox(height: 10),
+DropdownButtonFormField<String>(
+value: _method.isEmpty ? null : _method,
+decoration: const InputDecoration(
+labelText: 'Paid by (optional)',
+border: OutlineInputBorder(),
+isDense: true),
+items: [
+for (final m in methodItems)
+DropdownMenuItem(value: m, child: Text(m)),
+],
+onChanged: (v) => setState(() => _method = v ?? ''),
+),
+const SizedBox(height: 10),
+OutlinedButton.icon(
+onPressed: () async {
+final d = await showDatePicker(
+context: context,
+initialDate: _date,
+firstDate: DateTime(2020),
+lastDate: DateTime(DateTime.now().year + 2, 12, 31),
+);
+if (d != null) setState(() => _date = d);
+},
+icon: const Icon(Icons.event),
+label: Text(DateFormat('d MMM yyyy').format(_date)),
+),
+const SizedBox(height: 10),
+TextField(
+controller: _note,
+maxLength: 120,
+decoration: const InputDecoration(
+labelText: 'Note (optional)',
+border: OutlineInputBorder(),
+isDense: true),
+),
+if (_error != null)
+Text(_error!, style: const TextStyle(color: kRed)),
+]),
+),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(context),
+child: const Text('Cancel')),
+FilledButton(onPressed: _submit, child: const Text('Save')),
+],
+);
+}
 }
 
 // ======================= FINANCE REPORT =======================
