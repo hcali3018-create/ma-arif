@@ -42836,6 +42836,11 @@ await user.delete();
 } catch (_) {
 await auth.signOut();
 }
+if (teacherLookupError != null) {
+loginNotice.value = 'The teacher list of a school could not be read. '
+'Allow signed-in users to read \"teachers\" and '
+'\"branches/{id}/teachers\" in the Firestore rules.\n$teacherLookupError';
+}
 return false;
 }
 final usersCol = FirebaseFirestore.instance.collection('users');
@@ -43102,6 +43107,7 @@ rethrow;
 TextInput.finishAutofillContext();
 }
 } on FirebaseAuthException catch (e) {
+if (!mounted) return;
 setState(() {
 _error = switch (e.code) {
 'invalid-credential' ||
@@ -44992,7 +44998,10 @@ return null;
 /// school (teachers added by a branch admin are saved under that school).
 /// Used at sign in, when no school is open yet. Returns the teacher record
 /// and the id of the school it was found in ('' = the main school).
+String? teacherLookupError;
+
 Future<(TeacherInfo, String)?> findTeacherByEmailAnywhere(String email) async {
+teacherLookupError = null;
 final db = FirebaseFirestore.instance;
 final e = email.trim();
 Future<TeacherInfo?> inCol(CollectionReference<Map<String, dynamic>> col) async {
@@ -45000,7 +45009,10 @@ for (final v in {e.toLowerCase(), e}) {
 try {
 final q = await col.where('email', isEqualTo: v).limit(1).get();
 if (q.docs.isNotEmpty) return TeacherInfo.fromDoc(q.docs.first);
-} catch (_) {} // no permission for this school: try the next one
+} catch (err) {
+// no permission for this school: try the next one, but remember it
+teacherLookupError = '$err';
+}
 }
 return null;
 }
