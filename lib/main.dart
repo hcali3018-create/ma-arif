@@ -1426,6 +1426,211 @@ class _EditBranchDialogState extends State<_EditBranchDialog> {
   }
 }
 
+/// The school an account belongs to ('' = the main school).
+String _schoolOfUser(Map<String, dynamic> m, List<SchoolBranch> branches) {
+  final b = '${m['branch'] ?? ''}'.trim();
+  return branches.any((x) => x.id == b) ? b : '';
+}
+
+/// Number of accounts in every school (for the Schools dialog). System
+/// administrators work in all schools, so they are counted in the total only.
+class _SchoolUserStats {
+  final int total, admins;
+  final Map<String, int> perSchool;
+  const _SchoolUserStats(this.total, this.admins, this.perSchool);
+
+  factory _SchoolUserStats.from(
+      QuerySnapshot<Map<String, dynamic>>? snap, List<SchoolBranch> branches) {
+    var total = 0, admins = 0;
+    final per = <String, int>{};
+    for (final d in snap?.docs ??
+        const <QueryDocumentSnapshot<Map<String, dynamic>>>[]) {
+      final m = d.data();
+      if (m['rejected'] == true) continue;
+      total++;
+      if ('${m['role'] ?? 'teacher'}' == 'admin') {
+        admins++;
+        continue;
+      }
+      final id = _schoolOfUser(m, branches);
+      per[id] = (per[id] ?? 0) + 1;
+    }
+    return _SchoolUserStats(total, admins, per);
+  }
+
+  int of(String id) => perSchool[id] ?? 0;
+}
+
+/// The people of one school (or of every school when [branchId] is null).
+class _SchoolUsersDialog extends StatefulWidget {
+  final String? branchId;
+  final String title;
+  const _SchoolUsersDialog({required this.branchId, required this.title});
+  @override
+  State<_SchoolUsersDialog> createState() => _SchoolUsersDialogState();
+}
+
+class _SchoolUsersDialogState extends State<_SchoolUsersDialog> {
+  String _q = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final branches = knownBranches.value;
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SizedBox(
+        width: 520,
+        height: 480,
+        child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          stream: FirebaseFirestore.instance.collection('users').snapshots(),
+          builder: (ctx, snap) {
+            if (snap.hasError) {
+              return Center(
+                  child: Text('The people could not be loaded.\n${snap.error}',
+                      textAlign: TextAlign.center));
+            }
+            if (!snap.hasData) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            final all = <Map<String, dynamic>>[];
+            for (final d in snap.data!.docs) {
+              final m = d.data();
+              if (m['rejected'] == true) continue;
+              final role = '${m['role'] ?? 'teacher'}';
+              if (widget.branchId != null) {
+                // administrators work in every school: not listed per school
+                if (role == 'admin') continue;
+                if (_schoolOfUser(m, branches) != widget.branchId) continue;
+              }
+              all.add({...m, '_uid': d.id});
+            }
+            String nameOf(Map<String, dynamic> m) =>
+                '${m['name'] ?? ''}'.trim().isNotEmpty
+                    ? '${m['name']}'.trim()
+                    : '${m['email'] ?? ''}'.trim();
+            all.sort((a, b) =>
+                nameOf(a).toLowerCase().compareTo(nameOf(b).toLowerCase()));
+            // how many of each account type
+            final byRole = <String, int>{};
+            for (final m in all) {
+              final r = '${m['role'] ?? 'teacher'}';
+              byRole[r] = (byRole[r] ?? 0) + 1;
+            }
+            final shown = all.where((m) {
+              final t = '${m['name'] ?? ''} ${m['email'] ?? ''}'.toLowerCase();
+              return _q.isEmpty || t.contains(_q);
+            }).toList();
+            return Column(children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                    [
+                      '${all.length} ${all.length == 1 ? 'user' : 'users'}',
+                      for (final e in byRole.entries)
+                        '${UserProfile.roleLabel(e.key)} ${e.value}',
+                    ].join(' · '),
+                    style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: cs.primary)),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                decoration: const InputDecoration(
+                    hintText: 'Search name or email',
+                    prefixIcon: Icon(Icons.search),
+                    isDense: true,
+                    border: OutlineInputBorder()),
+                onChanged: (v) => setState(() => _q = v.trim().toLowerCase()),
+              ),
+              const SizedBox(height: 8),
+              Expanded(
+                child: shown.isEmpty
+                    ? const Center(child: Text('Nobody found.'))
+                    : ListView.separated(
+                  itemCount: shown.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (ctx, i) {
+                    final m = shown[i];
+                    final role = '${m['role'] ?? 'teacher'}';
+                    final email = '${m['email'] ?? ''}'.trim();
+                    final isBA = m['branchAdmin'] == true &&
+                        _schoolOfUser(m, branches).isNotEmpty;
+                    return ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(nameOf(m),
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w600)),
+                      subtitle: Text(
+                          [
+                            UserProfile.roleLabel(role),
+                            if (isBA) 'Branch admin',
+                            if ('${m['name'] ?? ''}'.trim().isNotEmpty &&
+                                email.isNotEmpty)
+                              email,
+                          ].join(' · '),
+                          overflow: TextOverflow.ellipsis),
+                      // change the school of this person (administrators
+                      // work in every school)
+                      trailing: role == 'admin'
+                          ? const Text('All schools',
+                          style: TextStyle(
+                              fontSize: 12.5, color: Colors.black54))
+                          : SizedBox(
+                        width: 150,
+                        child: DropdownButton<String>(
+                          isExpanded: true,
+                          isDense: true,
+                          underline: const SizedBox.shrink(),
+                          value: _schoolOfUser(m, branches),
+                          items: [
+                            DropdownMenuItem(
+                                value: '',
+                                child: Text(mainSchoolName.value,
+                                    overflow:
+                                    TextOverflow.ellipsis)),
+                            for (final b in branches)
+                              DropdownMenuItem(
+                                  value: b.id,
+                                  child: Text(b.name,
+                                      overflow:
+                                      TextOverflow.ellipsis)),
+                          ],
+                          onChanged: (v) async {
+                            if (v == null) return;
+                            try {
+                              await setUserBranch(
+                                  '${m['_uid']}', v);
+                            } catch (e) {
+                              if (!mounted) return;
+                              ScaffoldMessenger.maybeOf(context)
+                                  ?.showSnackBar(SnackBar(
+                                  content: Text(
+                                      'Could not save: $e')));
+                            }
+                          },
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ]);
+          },
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close')),
+      ],
+    );
+  }
+}
+
 /// The "Schools / branches" dialog: switch school, add, rename, remove and
 /// give people to a school. Administrator only.
 Future<void> showBranchDialog(BuildContext context) async {
@@ -1452,149 +1657,194 @@ Future<void> showBranchDialog(BuildContext context) async {
           ];
           return AlertDialog(
             title: const Text('Schools / branches'),
-            content: SizedBox(
-              width: 420,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                        'Each school has its own students, classes, exams, '
-                            'results, attendance, finance, letterhead and '
-                            'settings. Tap a school to open it. Teachers and '
-                            'accounts are shared; give each person to a school '
-                            'with "Assign people".',
-                        style: TextStyle(fontSize: 13, color: Colors.black54)),
-                    const SizedBox(height: 10),
-                    for (final b in items)
-                      ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(
-                            b.id == activeBranch.value
-                                ? Icons.radio_button_checked
-                                : Icons.radio_button_unchecked,
-                            color: cs.primary),
-                        title: Text(b.name,
-                            style: TextStyle(
-                                fontWeight: b.id == activeBranch.value
-                                    ? FontWeight.w800
-                                    : FontWeight.w500)),
-                        subtitle: b.id.isEmpty
-                            ? const Text('Original school')
-                            : null,
-                        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                          IconButton(
-                            tooltip: 'Edit name and administrator',
-                            icon: const Icon(Icons.edit_outlined, size: 20),
-                            onPressed: () async {
-                              final n = await showDialog<String>(
-                                  context: ctx,
-                                  builder: (_) => _EditBranchDialog(b));
-                              if (n == null || n == b.name) return;
-                              final e = await renameBranch(b.id, n);
-                              if (e != null && ctx.mounted) toast(ctx, e);
-                            },
+            content: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              stream: FirebaseFirestore.instance.collection('users').snapshots(),
+              builder: (sctx, usnap) {
+                final stats =
+                _SchoolUserStats.from(usnap.data, knownBranches.value);
+                return SizedBox(
+                  width: 420,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                            'Each school has its own students, classes, exams, '
+                                'results, attendance, finance, letterhead and '
+                                'settings. Tap a school to open it. Teachers and '
+                                'accounts are shared; give each person to a school '
+                                'with "Assign people".',
+                            style: TextStyle(fontSize: 13, color: Colors.black54)),
+                        const SizedBox(height: 10),
+                        // users across every school (tap to see the list)
+                        Card(
+                          margin: EdgeInsets.zero,
+                          color: cs.primaryContainer.withValues(alpha: 0.45),
+                          child: ListTile(
+                            dense: true,
+                            leading: Icon(Icons.groups_2_outlined, color: cs.primary),
+                            title: Text(
+                                usnap.hasError
+                                    ? 'Users could not be counted'
+                                    : '${stats.total} users in total',
+                                style: const TextStyle(fontWeight: FontWeight.w800)),
+                            subtitle: Text(
+                                'Across ${items.length} '
+                                    '${items.length == 1 ? 'school' : 'schools'}'
+                                    '${stats.admins > 0 ? ' · ${stats.admins} admin${stats.admins == 1 ? '' : 's'} (all schools)' : ''}'
+                                    ' · tap to see everyone'),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => showDialog<void>(
+                                context: ctx,
+                                builder: (_) => const _SchoolUsersDialog(
+                                    branchId: null, title: 'All users')),
                           ),
-                          if (b.id.isNotEmpty)
-                            IconButton(
-                              tooltip: 'Remove from the list',
-                              icon: Icon(Icons.delete_outline,
-                                  size: 20, color: cs.error),
-                              onPressed: () async {
-                                final ok = await showDialog<bool>(
-                                  context: ctx,
-                                  builder: (c2) => AlertDialog(
-                                    title: Text('Remove ${b.name}?'),
-                                    content: const Text(
-                                        'The school disappears from the app and '
-                                            'people assigned to it go back to the '
-                                            'main school. Its records are NOT '
-                                            'deleted from the database, but they '
-                                            'can no longer be opened from the app.'),
-                                    actions: [
-                                      TextButton(
-                                          onPressed: () =>
-                                              Navigator.pop(c2, false),
-                                          child: const Text('Cancel')),
-                                      FilledButton(
-                                          style: FilledButton.styleFrom(
-                                              backgroundColor: cs.error),
-                                          onPressed: () =>
-                                              Navigator.pop(c2, true),
-                                          child: const Text('Remove')),
-                                    ],
-                                  ),
-                                );
-                                if (ok != true) return;
-                                final e = await removeBranch(b.id);
-                                if (e != null && ctx.mounted) toast(ctx, e);
-                              },
-                            ),
-                        ]),
-                        onTap: () => Navigator.pop(ctx, b),
-                      ),
-                    const Divider(height: 24),
-                    TextField(
-                      controller: ctl,
-                      decoration: InputDecoration(
-                        labelText: 'Add a school / branch',
-                        hintText: 'e.g. Hargeisa Branch',
-                        errorText: err,
-                        isDense: true,
-                        border: const OutlineInputBorder(),
-                      ),
+                        ),
+                        const SizedBox(height: 6),
+                        for (final b in items)
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                                b.id == activeBranch.value
+                                    ? Icons.radio_button_checked
+                                    : Icons.radio_button_unchecked,
+                                color: cs.primary),
+                            title: Text(b.name,
+                                style: TextStyle(
+                                    fontWeight: b.id == activeBranch.value
+                                        ? FontWeight.w800
+                                        : FontWeight.w500)),
+                            subtitle: b.id.isEmpty
+                                ? const Text('Original school')
+                                : null,
+                            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding:
+                                    const EdgeInsets.symmetric(horizontal: 6)),
+                                icon: const Icon(Icons.people_outline, size: 18),
+                                label: Text('${stats.of(b.id)}'),
+                                onPressed: () => showDialog<void>(
+                                    context: ctx,
+                                    builder: (_) => _SchoolUsersDialog(
+                                        branchId: b.id,
+                                        title: 'Users of ${b.name}')),
+                              ),
+                              IconButton(
+                                tooltip: 'Edit name and administrator',
+                                icon: const Icon(Icons.edit_outlined, size: 20),
+                                onPressed: () async {
+                                  final n = await showDialog<String>(
+                                      context: ctx,
+                                      builder: (_) => _EditBranchDialog(b));
+                                  if (n == null || n == b.name) return;
+                                  final e = await renameBranch(b.id, n);
+                                  if (e != null && ctx.mounted) toast(ctx, e);
+                                },
+                              ),
+                              if (b.id.isNotEmpty)
+                                IconButton(
+                                  tooltip: 'Remove from the list',
+                                  icon: Icon(Icons.delete_outline,
+                                      size: 20, color: cs.error),
+                                  onPressed: () async {
+                                    final ok = await showDialog<bool>(
+                                      context: ctx,
+                                      builder: (c2) => AlertDialog(
+                                        title: Text('Remove ${b.name}?'),
+                                        content: const Text(
+                                            'The school disappears from the app and '
+                                                'people assigned to it go back to the '
+                                                'main school. Its records are NOT '
+                                                'deleted from the database, but they '
+                                                'can no longer be opened from the app.'),
+                                        actions: [
+                                          TextButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(c2, false),
+                                              child: const Text('Cancel')),
+                                          FilledButton(
+                                              style: FilledButton.styleFrom(
+                                                  backgroundColor: cs.error),
+                                              onPressed: () =>
+                                                  Navigator.pop(c2, true),
+                                              child: const Text('Remove')),
+                                        ],
+                                      ),
+                                    );
+                                    if (ok != true) return;
+                                    final e = await removeBranch(b.id);
+                                    if (e != null && ctx.mounted) toast(ctx, e);
+                                  },
+                                ),
+                            ]),
+                            onTap: () => Navigator.pop(ctx, b),
+                          ),
+                        const Divider(height: 24),
+                        TextField(
+                          controller: ctl,
+                          decoration: InputDecoration(
+                            labelText: 'Add a school / branch',
+                            hintText: 'e.g. Hargeisa Branch',
+                            errorText: err,
+                            isDense: true,
+                            border: const OutlineInputBorder(),
+                          ),
+                        ),
+                        CheckboxListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          value: copy,
+                          onChanged: (v) => setD(() => copy = v ?? true),
+                          title: const Text(
+                              'Start with the main school\'s subjects, classes, '
+                                  'grades and access',
+                              style: TextStyle(fontSize: 13)),
+                        ),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: FilledButton.icon(
+                            onPressed: busy
+                                ? null
+                                : () async {
+                              setD(() {
+                                busy = true;
+                                err = null;
+                              });
+                              final e =
+                              await addBranch(ctl.text, copySettings: copy);
+                              if (!ctx.mounted) return;
+                              setD(() {
+                                busy = false;
+                                err = e;
+                              });
+                              if (e == null) {
+                                ctl.clear();
+                                toast(ctx,
+                                    'School added. Tap it to open it and set it up.');
+                              }
+                            },
+                            icon: const Icon(Icons.add_business, size: 18),
+                            label: const Text('Add school'),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        OutlinedButton.icon(
+                          onPressed: () => showDialog<void>(
+                              context: ctx,
+                              builder: (_) => const _BranchPeopleDialog()),
+                          icon: const Icon(Icons.groups_2_outlined, size: 18),
+                          label: const Text('Assign people to schools'),
+                        ),
+                      ],
                     ),
-                    CheckboxListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      controlAffinity: ListTileControlAffinity.leading,
-                      value: copy,
-                      onChanged: (v) => setD(() => copy = v ?? true),
-                      title: const Text(
-                          'Start with the main school\'s subjects, classes, '
-                              'grades and access',
-                          style: TextStyle(fontSize: 13)),
-                    ),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: FilledButton.icon(
-                        onPressed: busy
-                            ? null
-                            : () async {
-                          setD(() {
-                            busy = true;
-                            err = null;
-                          });
-                          final e =
-                          await addBranch(ctl.text, copySettings: copy);
-                          if (!ctx.mounted) return;
-                          setD(() {
-                            busy = false;
-                            err = e;
-                          });
-                          if (e == null) {
-                            ctl.clear();
-                            toast(ctx,
-                                'School added. Tap it to open it and set it up.');
-                          }
-                        },
-                        icon: const Icon(Icons.add_business, size: 18),
-                        label: const Text('Add school'),
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    OutlinedButton.icon(
-                      onPressed: () => showDialog<void>(
-                          context: ctx,
-                          builder: (_) => const _BranchPeopleDialog()),
-                      icon: const Icon(Icons.groups_2_outlined, size: 18),
-                      label: const Text('Assign people to schools'),
-                    ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             ),
             actions: [
               TextButton(
