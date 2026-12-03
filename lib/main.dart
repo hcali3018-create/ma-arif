@@ -18925,6 +18925,9 @@ class StudentInfo {
   /// Male / Female, the primary school, the EMIS ID, and how the student
   /// joined (Certificate / Transfer).
   final String gender, primarySchool, emisId, certificate;
+
+  /// Finance: this student pays no monthly fee.
+  final bool feeFree;
   const StudentInfo(
       {required this.id,
         required this.name,
@@ -18937,6 +18940,7 @@ class StudentInfo {
         this.primarySchool = '',
         this.emisId = '',
         this.certificate = '',
+        this.feeFree = false,
         this.createdAt});
 
   /// For lists and reports: all numbers on one line, '' when there is none.
@@ -20786,6 +20790,7 @@ class SchoolService {
             name: d.data()['name'] ?? '',
             sectionId: sectionId,
             studentNo: '${d.data()['studentNo'] ?? ''}'.trim(),
+            feeFree: d.data()['feeFree'] == true,
             createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
     ];
     // the same student saved twice in this section is listed once
@@ -21029,6 +21034,7 @@ Stream<List<StudentInfo>> watchAllStudents() =>
             primarySchool: '${d.data()['primarySchool'] ?? ''}'.trim(),
             emisId: '${d.data()['emisId'] ?? ''}'.trim(),
             certificate: '${d.data()['certificate'] ?? ''}'.trim(),
+            feeFree: d.data()['feeFree'] == true,
             createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
     ]);
 
@@ -34024,6 +34030,44 @@ content: Text(
 }
 }
 
+/// Makes a student free (no monthly fee) or charges him / her again.
+Future<void> _setFree(StudentInfo s, bool free) async {
+final ok = await showDialog<bool>(
+context: context,
+builder: (c) => AlertDialog(
+title: Text(free ? 'Make student free?' : 'Charge the fee again?'),
+content: Text(free
+? '${s.name} will pay no monthly fee. He / she will not be counted '
+'in Expected or Outstanding.'
+    : '${s.name} will pay the monthly fee of the class again.'),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(c, false),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () => Navigator.pop(c, true),
+child: Text(free ? 'Make free' : 'Charge again')),
+],
+),
+);
+if (ok != true || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await FirebaseFirestore.instance
+    .yearCol('students')
+    .doc(s.id)
+    .update({'feeFree': free}).timeout(const Duration(seconds: 30),
+onTimeout: () {
+throw Exception('Saving timed out. Check the internet connection.');
+});
+messenger.showSnackBar(SnackBar(
+content: Text(free ? '${s.name} is now free' : 'Fee restored')));
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content: Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
 Future<void> _deletePay(_Pay p) async {
 final ok = await showDialog<bool>(
 context: context,
@@ -34346,7 +34390,8 @@ color: kGreen,
 const SizedBox(height: 6),
 Text(
 '${(pct * 100).round()}% collected · ${count[2]} paid · '
-'${count[1]} partial · ${count[0]} unpaid',
+'${count[1]} partial · ${count[0]} unpaid'
+'${count[3] > 0 ? ' · ${count[3]} free' : ''}',
 style: const TextStyle(fontSize: 12, color: Colors.black54)),
 ]),
 ),
@@ -34356,17 +34401,22 @@ style: const TextStyle(fontSize: 12, color: Colors.black54)),
 Widget _studentCard(
 int i, StudentInfo s, double paid, double fee, int status,
 {String? cls}) {
-final c = status == 2
+final free = status == 3;
+final c = free
+? Colors.blue.shade700
+    : status == 2
 ? kGreen
     : status == 1
 ? Colors.orange.shade700
     : kRed;
-final label = status == 2
+final label = free
+? 'Free'
+    : status == 2
 ? 'Paid'
     : status == 1
 ? 'Partial'
     : 'Unpaid';
-final bal = fee - paid;
+final bal = free ? 0.0 : fee - paid;
 return Card(
 margin: const EdgeInsets.symmetric(vertical: 3),
 child: ListTile(
@@ -34382,9 +34432,13 @@ maxLines: 2,
 overflow: TextOverflow.ellipsis,
 style:
 const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600)),
-subtitle: Text(
-'${cls == null ? '' : '$cls · '}Paid ${_money(paid)} of ${_money(fee)}'),
-trailing: Column(
+subtitle: Text(free
+? '${cls == null ? '' : '$cls · '}No monthly fee'
+    : '${cls == null ? '' : '$cls · '}Paid ${_money(paid)} of ${_money(fee)}'),
+trailing: Row(
+mainAxisSize: MainAxisSize.min,
+children: [
+Column(
 mainAxisAlignment: MainAxisAlignment.center,
 crossAxisAlignment: CrossAxisAlignment.end,
 children: [
@@ -34394,6 +34448,25 @@ color: c, fontWeight: FontWeight.w700, fontSize: 13)),
 if (bal > 0)
 Text('Due ${_money(bal)}',
 style: const TextStyle(fontSize: 11, color: Colors.black54)),
+],
+),
+PopupMenuButton<bool>(
+tooltip: free ? 'Charge the fee again' : 'Make free',
+icon: const Icon(Icons.more_vert, size: 20),
+padding: EdgeInsets.zero,
+onSelected: (v) => _setFree(s, v),
+itemBuilder: (_) => [
+PopupMenuItem<bool>(
+value: !free,
+child: Row(children: [
+Icon(free ? Icons.undo : Icons.volunteer_activism_outlined,
+size: 18),
+const SizedBox(width: 8),
+Text(free ? 'Charge fee again' : 'Make free'),
+]),
+),
+],
+),
 ],
 ),
 ),
@@ -34406,26 +34479,26 @@ final secOf = {for (final x in secs) x.id: x};
 // every student pays the fee of the form of his / her own class
 double feeOf(StudentInfo s) =>
 appSettings.value.monthlyFees[secOf[s.sectionId]?.form ?? ''] ?? 0.0;
-int statusOf(double paid, double fee) =>
-paid <= 0 ? 0 : (paid >= fee ? 2 : 1);
+int statusOf(double paid, double fee, {bool free = false}) =>
+free ? 3 : (paid <= 0 ? 0 : (paid >= fee ? 2 : 1));
 final rows = [
 for (var i = 0; i < students.length; i++)
 (
 i: i,
 s: students[i],
-fee: feeOf(students[i]),
+fee: students[i].feeFree ? 0.0 : feeOf(students[i]),
 paid: _paysOf(students[i], pays)
     .fold<double>(0, (a, p) => a + p.amount + p.discount),
 cash: _paysOf(students[i], pays).fold<double>(0, (a, p) => a + p.amount),
 ),
 ];
 var expected = 0.0, collected = 0.0, outstanding = 0.0;
-final count = [0, 0, 0];
+final count = [0, 0, 0, 0];
 for (final r in rows) {
 expected += r.fee;
 collected += r.cash;
 outstanding += (r.fee - r.paid) > 0 ? (r.fee - r.paid) : 0.0;
-count[statusOf(r.paid, r.fee)]++;
+count[statusOf(r.paid, r.fee, free: r.s.feeFree)]++;
 }
 final noFee = [
 for (final f in {for (final x in secs) x.form})
@@ -34433,7 +34506,8 @@ if ((appSettings.value.monthlyFees[f] ?? 0.0) <= 0) f
 ];
 final shown = [
 for (final r in rows)
-if ((_filter == -1 || statusOf(r.paid, r.fee) == _filter) &&
+if ((_filter == -1 ||
+statusOf(r.paid, r.fee, free: r.s.feeFree) == _filter) &&
 (_search.isEmpty || r.s.name.toLowerCase().contains(_search)))
 r
 ];
@@ -34464,6 +34538,7 @@ chip('All', -1, students.length),
 chip('Unpaid', 0, count[0]),
 chip('Partial', 1, count[1]),
 chip('Paid', 2, count[2]),
+if (count[3] > 0 || _filter == 3) chip('Free', 3, count[3]),
 ]),
 const SizedBox(height: 6),
 if (shown.isEmpty)
@@ -34473,7 +34548,8 @@ child: Center(child: Text('No students in this filter.')),
 )
 else
 for (final r in shown)
-_studentCard(r.i, r.s, r.paid, r.fee, statusOf(r.paid, r.fee),
+_studentCard(r.i, r.s, r.paid, r.fee,
+statusOf(r.paid, r.fee, free: r.s.feeFree),
 cls: all ? secOf[r.s.sectionId]?.label : null),
 ],
 );
@@ -34735,9 +34811,13 @@ if (_classId != _allClasses && sec.id != _classId) continue;
 final fee = appSettings.value.monthlyFees[sec.form] ?? 0.0;
 final mine = [for (final s in students) if (s.sectionId == sec.id) s]
 ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-var paidN = 0, partialN = 0, unpaidN = 0;
+var paidN = 0, partialN = 0, unpaidN = 0, freeN = 0;
 var coll = 0.0, dsc = 0.0, due = 0.0;
 for (final s in mine) {
+if (s.feeFree) {
+freeN++; // free students are not charged
+continue;
+}
 final t = twins[s.id];
 final other = t != null && t != s.id ? t : null;
 final c = (cash[s.id] ?? 0) + (other == null ? 0 : (cash[other] ?? 0));
@@ -34757,7 +34837,7 @@ partialN++;
 if (owed > 0) owe.add(_FinOwe(s.name, sec.label, s.phoneText, settled, owed));
 }
 rows.add(_FinClassRow(sec.label, mine.length, paidN, partialN, unpaidN, fee,
-fee * mine.length, coll, dsc, due));
+fee * (mine.length - freeN), coll, dsc, due));
 }
 return _FinData(secs, rows, owe);
 }
