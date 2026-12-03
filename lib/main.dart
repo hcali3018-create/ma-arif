@@ -42826,7 +42826,9 @@ rethrow;
 }
 final user = cred.user!;
 try {
-final t = await findTeacherByEmail(email);
+final found = await findTeacherByEmailAnywhere(email);
+final t = found?.$1;
+final foundBranch = found?.$2 ?? '';
 if (t == null) {
 // not a registered teacher: no account must be left behind
 try {
@@ -42851,6 +42853,9 @@ if (UserProfile.roles.contains('${m['role']}')) {
 keep['role'] = m['role'];
 }
 if (m['access'] is List) keep['access'] = m['access'];
+final pb = '${m['branch'] ?? ''}'.trim();
+if (pb.isNotEmpty) keep['branch'] = pb;
+if (m['branchAdmin'] == true) keep['branchAdmin'] = true;
 }
 } catch (_) {}
 }
@@ -42858,6 +42863,8 @@ await usersCol.doc(user.uid).set({
 'role': 'teacher',
 'name': t.name,
 'email': email,
+// the school the teacher record was found in
+if (foundBranch.isNotEmpty) 'branch': foundBranch,
 'createdAt': FieldValue.serverTimestamp(),
 ...keep,
 });
@@ -44977,6 +44984,33 @@ final e = email.trim();
 for (final v in {e.toLowerCase(), e}) {
 final q = await col.where('email', isEqualTo: v).limit(1).get();
 if (q.docs.isNotEmpty) return TeacherInfo.fromDoc(q.docs.first);
+}
+return null;
+}
+
+/// Like [findTeacherByEmail], but looks in the main school AND in every other
+/// school (teachers added by a branch admin are saved under that school).
+/// Used at sign in, when no school is open yet. Returns the teacher record
+/// and the id of the school it was found in ('' = the main school).
+Future<(TeacherInfo, String)?> findTeacherByEmailAnywhere(String email) async {
+final db = FirebaseFirestore.instance;
+final e = email.trim();
+Future<TeacherInfo?> inCol(CollectionReference<Map<String, dynamic>> col) async {
+for (final v in {e.toLowerCase(), e}) {
+try {
+final q = await col.where('email', isEqualTo: v).limit(1).get();
+if (q.docs.isNotEmpty) return TeacherInfo.fromDoc(q.docs.first);
+} catch (_) {} // no permission for this school: try the next one
+}
+return null;
+}
+
+final main = await inCol(db.collection('teachers'));
+if (main != null) return (main, '');
+if (knownBranches.value.isEmpty) await loadBranches();
+for (final b in knownBranches.value) {
+final t = await inCol(db.collection('branches').doc(b.id).collection('teachers'));
+if (t != null) return (t, b.id);
 }
 return null;
 }
