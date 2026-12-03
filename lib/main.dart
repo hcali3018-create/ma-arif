@@ -1089,6 +1089,15 @@ Future<void> setUserBranch(String uid, String id) async {
   }, SetOptions(merge: true));
 }
 
+/// Sets the account type of a person (e.g. 'teacher' for teacher / staff).
+Future<void> setUserRole(String uid, String role) async {
+  if (!isSystemAdmin) return;
+  await FirebaseFirestore.instance
+      .collection('users')
+      .doc(uid)
+      .set({'role': role}, SetOptions(merge: true));
+}
+
 /// True when this account belongs to the school that is open (accounts that
 /// were never assigned to a school belong to the main school).
 bool _userInOpenSchool(Map<String, dynamic> m) =>
@@ -1781,7 +1790,8 @@ class _BranchPeopleDialogState extends State<_BranchPeopleDialog> {
                                     onChanged: (v) =>
                                         _run(() => setUserBranch(uid, v ?? '')),
                                   ),
-                                  if (role != 'student')
+                                  if (role != 'student') ...[
+                                    // Tick 1: administrator of this school
                                     Row(mainAxisSize: MainAxisSize.min, children: [
                                       SizedBox(
                                         width: 28,
@@ -1803,6 +1813,32 @@ class _BranchPeopleDialogState extends State<_BranchPeopleDialog> {
                                             style: const TextStyle(fontSize: 12.5)),
                                       ),
                                     ]),
+                                    // Tick 2: teacher / staff account type
+                                    Row(mainAxisSize: MainAxisSize.min, children: [
+                                      SizedBox(
+                                        width: 28,
+                                        height: 24,
+                                        child: Checkbox(
+                                          visualDensity: VisualDensity.compact,
+                                          value: role == 'teacher',
+                                          // Ticking makes the person a teacher /
+                                          // staff. To give another type (finance,
+                                          // student affairs...) use Settings > Users.
+                                          onChanged: role == 'teacher'
+                                              ? null
+                                              : (v) {
+                                            if (v == true) {
+                                              _run(() => setUserRole(uid, 'teacher'));
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                      const Flexible(
+                                        child: Text('Teacher / Staff',
+                                            style: TextStyle(fontSize: 12.5)),
+                                      ),
+                                    ]),
+                                  ],
                                 ],
                               ),
                             ),
@@ -48961,7 +48997,7 @@ _tables(), _period,
 title: 'LESSON PLAN'),
 ),
 ]),
-if (_generated)
+if (_generated)s
 for (final s in _sections)
 Padding(
 padding: const EdgeInsets.only(top: 12),
