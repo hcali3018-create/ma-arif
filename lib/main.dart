@@ -18644,6 +18644,9 @@ class ImportPreview {
   final List<({String name, String cls, List<String> changes})> changed;
   final List<String> newSections;
   final int unchanged, skipped, noPhone;
+  // rows that could not be read as a student (class not recognised ...)
+  final int unreadable;
+  final List<String> samples;
   const ImportPreview({
     required this.newStudents,
     required this.changed,
@@ -18651,6 +18654,8 @@ class ImportPreview {
     required this.unchanged,
     required this.skipped,
     required this.noPhone,
+    this.unreadable = 0,
+    this.samples = const [],
   });
   bool get isEmpty =>
       newStudents.isEmpty && changed.isEmpty && newSections.isEmpty;
@@ -18658,6 +18663,27 @@ class ImportPreview {
 
 /// Lists what will change and asks for confirmation. true = save it.
 Future<bool> showImportPreview(BuildContext context, ImportPreview p) async {
+  if (p.isEmpty && p.unreadable > 0 && p.unchanged == 0) {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('No students could be read'),
+        content: SingleChildScrollView(
+          child: Text('${p.unreadable} rows in the file were not understood, '
+              'so nothing was saved.\n\n'
+              'Each row needs a class (1A, 2C, Form1 B ...) and the student '
+              'name. The class number must be one of the classes set in '
+              'Settings > Subjects & classes (${ExamService.forms.join(', ')}).'
+              '${p.samples.isEmpty ? '' : '\n\nFirst rows that were not read:\n${p.samples.join('\n')}'}'),
+        ),
+        actions: [
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+        ],
+      ),
+    );
+    return false;
+  }
   if (p.isEmpty) {
     await showDialog<void>(
       context: context,
@@ -20066,8 +20092,16 @@ class SchoolService {
   static String? _normForm(String raw) {
     final m = RegExp(r'\d+').firstMatch(raw);
     if (m == null) return null;
-    final f = 'Form${int.parse(m[0]!)}';
-    return ExamService.forms.contains(f) ? f : null;
+    final n = int.parse(m[0]!);
+    final f = 'Form$n';
+    if (ExamService.forms.contains(f)) return f;
+    // The school may call its classes something else ("Form 1", "Grade 1"):
+    // match by the number so the rows are not thrown away.
+    for (final x in ExamService.forms) {
+      final d = RegExp(r'\d+').firstMatch(x);
+      if (d != null && int.parse(d[0]!) == n) return x;
+    }
+    return null;
   }
 
   /// Reads a CSV text (comma, semicolon or tab separated).
@@ -20179,11 +20213,12 @@ class SchoolService {
 
     final rows = <List<String>>[];
     for (final r
-    in RegExp(r'<row\b[^>]*>(.*?)</row>', dotAll: true).allMatches(sheet)) {
+    in RegExp(r'<row\b[^>]*?(?:/>|>(.*?)</row>)', dotAll: true)
+        .allMatches(sheet)) {
       final cells = <int, String>{};
       var maxCol = -1;
       for (final c in RegExp(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', dotAll: true)
-          .allMatches(r[1]!)) {
+          .allMatches(r[1] ?? '')) {
         final attrs = c[1] ?? '';
         final inner = c[2] ?? '';
         final ref = RegExp(r'\br="([A-Za-z]+)\d+"').firstMatch(attrs)?.group(1);
@@ -20543,6 +20578,8 @@ class SchoolService {
     final pvChanged = <({String name, String cls, List<String> changes})>[];
     final pvSections = <String>[];
     var detailsUpdated = 0;
+    var unreadable = 0;
+    final unreadableSamples = <String>[];
 
     // A student that is already saved: only what is new or different in the
     // file is written (an empty cell never erases saved data).
@@ -20618,7 +20655,14 @@ class SchoolService {
           skipCols: skipCols,
           nameCol: nameCol);
       if (parsed == null) {
-        if (i > 0) skipped++; // the first row is normally the header
+        if (i > 0) {
+          skipped++; // the first row is normally the header
+          unreadable++;
+          if (unreadableSamples.length < 3) {
+            unreadableSamples.add(
+                row.where((c) => c.trim().isNotEmpty).take(5).join(' | '));
+          }
+        }
         continue;
       }
       final form = parsed.form;
@@ -20657,7 +20701,14 @@ class SchoolService {
         }));
       }
       final String sid = id;
-      if (name.isEmpty) continue; // a section with no student on this row
+      if (name.isEmpty) {
+        unreadable++;
+        if (unreadableSamples.length < 3) {
+          unreadableSamples.add(
+              row.where((c) => c.trim().isNotEmpty).take(5).join(' | '));
+        }
+        continue; // a section with no student on this row
+      }
       final thisClass = SectionInfo.code(form, section);
       final lname = name.toLowerCase();
       final phones = phonesOfRow(row);
@@ -20728,8 +20779,14 @@ class SchoolService {
         unchanged: unchanged,
         skipped: skipped,
         noPhone: noPhone,
+        unreadable: unreadable,
+        samples: unreadableSamples,
       ));
       if (!ok) return null; // cancelled: nothing was saved
+    } else if (writes.isEmpty && unchanged == 0 && unreadable > 0) {
+      throw Exception('No students could be read from the file (${unreadable} '
+          'rows). Each row needs a class (1A, 2C ...) and a student name, and '
+          'the class must exist in Settings > Subjects & classes.');
     }
     for (var i = 0; i < writes.length; i += 400) {
       final batch = _db.batch();
