@@ -1842,7 +1842,7 @@ class _SchoolsDashboardState extends State<_SchoolsDashboard> {
 
   Widget _section(String title, IconData icon, Color color, List<Widget> rows) =>
       Card(
-        margin: const EdgeInsets.only(bottom: 8),
+        margin: EdgeInsets.zero,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1920,7 +1920,7 @@ class _SchoolsDashboardState extends State<_SchoolsDashboard> {
       final header = Row(children: [
         Expanded(
           child: Text(
-              'Statistics of all schools${shownYear.isEmpty ? '' : ' · $shownYear'}',
+              shownYear.isEmpty ? 'All schools' : 'Academic year $shownYear',
               style:
               const TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
         ),
@@ -1951,8 +1951,38 @@ class _SchoolsDashboardState extends State<_SchoolsDashboard> {
         for (final x in l)
           if (x.failed.isNotEmpty) '${x.name} (${x.failed.join(', ')})'
       ];
-      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        header,
+      double sumD(double Function(_SchoolFigures) g) =>
+          l.fold<double>(0, (t, x) => t + g(x));
+      int sumI(int Function(_SchoolFigures) g) =>
+          l.fold<int>(0, (t, x) => t + g(x));
+      Widget kpi(String label, String value, Color color, IconData icon) =>
+          Card(
+            margin: EdgeInsets.zero,
+            child: SizedBox(
+              width: 170,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(children: [
+                        Icon(icon, size: 16, color: color),
+                        const SizedBox(width: 6),
+                        Text(label,
+                            style: const TextStyle(
+                                fontSize: 12, color: Colors.black54)),
+                      ]),
+                      const SizedBox(height: 4),
+                      Text(value,
+                          style: TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.w800,
+                              color: color)),
+                    ]),
+              ),
+            ),
+          );
+      final cards = <Widget>[
         _people('Students', Icons.school_outlined, kBlue, l, (x) => x.stuM,
                 (x) => x.stuF, (x) => x.stuO),
         _people('Teachers', Icons.person_outline, const Color(0xFF16A085), l,
@@ -1963,15 +1993,71 @@ class _SchoolsDashboardState extends State<_SchoolsDashboard> {
                 (x) => x.collected),
         _moneySection(
             'Expenses', Icons.trending_down, kRed, l, (x) => x.spent),
-        if (failed.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Text('Could not read: ${failed.join('; ')}',
-                style: const TextStyle(fontSize: 12, color: kRed)),
-          ),
-        const SizedBox(height: 4),
-      ]);
+      ];
+      return LayoutBuilder(builder: (context, c) {
+        final w = c.maxWidth;
+        final cols = w >= 1100 ? 3 : (w >= 700 ? 2 : 1);
+        const gap = 12.0;
+        final cw = (w - gap * (cols - 1)) / cols;
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          header,
+          Wrap(spacing: gap, runSpacing: gap, children: [
+            kpi('Students', '${sumI((x) => x.students)}', kBlue,
+                Icons.school_outlined),
+            kpi('Teachers', '${sumI((x) => x.teachers)}',
+                const Color(0xFF16A085), Icons.person_outline),
+            kpi('Other staff', '${sumI((x) => x.staff)}',
+                const Color(0xFF8E44AD), Icons.badge_outlined),
+            kpi('Money collected', _money(sumD((x) => x.collected)), kGreen,
+                Icons.trending_up),
+            kpi('Expenses', _money(sumD((x) => x.spent)), kRed,
+                Icons.trending_down),
+          ]),
+          const SizedBox(height: gap),
+          Wrap(spacing: gap, runSpacing: gap, children: [
+            for (final cd in cards) SizedBox(width: cw, child: cd),
+          ]),
+          if (failed.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Text('Could not read: ${failed.join('; ')}',
+                  style: const TextStyle(fontSize: 12, color: kRed)),
+            ),
+          const SizedBox(height: 16),
+        ]);
+      });
     },
+  );
+}
+
+
+/// The statistics of every school on a wide, full screen page.
+class _SchoolsStatsPage extends StatelessWidget {
+  final List<SchoolBranch> items;
+  const _SchoolsStatsPage({required this.items});
+
+  @override
+  Widget build(BuildContext context) => Dialog.fullscreen(
+    child: Scaffold(
+      appBar: AppBar(
+        leading: IconButton(
+          tooltip: 'Close',
+          icon: const Icon(Icons.close),
+          onPressed: () => Navigator.pop(context),
+        ),
+        title: const Text('Statistics of all schools'),
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1400),
+            child: _SchoolsDashboard(items,
+                key: ValueKey(items.map((b) => b.id).join(','))),
+          ),
+        ),
+      ),
+    ),
   );
 }
 
@@ -2177,7 +2263,7 @@ Future<void> showBranchDialog(BuildContext context) async {
                 final stats =
                 _SchoolUserStats.from(usnap.data, knownBranches.value);
                 return SizedBox(
-                  width: 520,
+                  width: 420,
                   child: SingleChildScrollView(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -2216,9 +2302,27 @@ Future<void> showBranchDialog(BuildContext context) async {
                           ),
                         ),
                         const SizedBox(height: 10),
-                        _SchoolsDashboard(items,
-                            key: ValueKey(items.map((b) => b.id).join(','))),
-                        const SizedBox(height: 4),
+                        Card(
+                          margin: EdgeInsets.zero,
+                          color: cs.secondaryContainer.withValues(alpha: 0.45),
+                          child: ListTile(
+                            dense: true,
+                            leading:
+                            Icon(Icons.insights_outlined, color: cs.primary),
+                            title: const Text('Statistics of all schools',
+                                style: TextStyle(fontWeight: FontWeight.w800)),
+                            subtitle: const Text(
+                                'Students, teachers, staff, money collected '
+                                    'and expenses · tap to open'),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => showDialog<void>(
+                              context: ctx,
+                              useSafeArea: false,
+                              builder: (_) => _SchoolsStatsPage(items: items),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
                         for (final b in items)
                           ListTile(
                             dense: true,
