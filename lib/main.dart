@@ -1702,6 +1702,279 @@ Future<void> showMyBranchPicker(BuildContext context) async {
 
 /// Number of accounts in every school (for the Schools dialog). System
 /// administrators work in all schools, so they are counted in the total only.
+
+// ===================== SCHOOLS DASHBOARD (all schools) =====================
+
+/// The figures of ONE school for the year on screen.
+class _SchoolFigures {
+  final String id, name;
+  _SchoolFigures(this.id, this.name);
+  int stuM = 0, stuF = 0, stuO = 0; // students
+  int teaM = 0, teaF = 0, teaO = 0; // teachers
+  int staM = 0, staF = 0, staO = 0; // other staff
+  double collected = 0, spent = 0;
+  final List<String> failed = [];
+  int get students => stuM + stuF + stuO;
+  int get teachers => teaM + teaF + teaO;
+  int get staff => staM + staF + staO;
+}
+
+String _genderKey(Object? g) {
+  final t = '${g ?? ''}'.trim().toLowerCase();
+  if (t == 'male' || t == 'm') return 'M';
+  if (t == 'female' || t == 'f') return 'F';
+  return 'O';
+}
+
+/// A collection of any school (not only the open one) for the year on screen.
+CollectionReference<Map<String, dynamic>> _colOfSchool(
+    String branch, String name) {
+  final db = FirebaseFirestore.instance;
+  final y = activeYear.value;
+  if (branch.isNotEmpty) {
+    final yy = y.isNotEmpty
+        ? y
+        : (baseYear.value.isNotEmpty ? baseYear.value : 'default');
+    return db
+        .collection('branches')
+        .doc(branch)
+        .collection('years')
+        .doc(yy)
+        .collection(name);
+  }
+  if (y.isEmpty || y == baseYear.value) return db.collection(name);
+  return db.collection('years').doc(y).collection(name);
+}
+
+Future<_SchoolFigures> _figuresOf(SchoolBranch b) async {
+  final f = _SchoolFigures(b.id, b.name);
+  final db = FirebaseFirestore.instance;
+  Future<QuerySnapshot<Map<String, dynamic>>?> read(
+      String what, Query<Map<String, dynamic>> q) async {
+    try {
+      return await q.get();
+    } catch (_) {
+      f.failed.add(what);
+      return null;
+    }
+  }
+
+  final r = await Future.wait([
+    read('students', _colOfSchool(b.id, 'students')),
+    read(
+        'teachers',
+        b.id.isEmpty
+            ? db.collection('teachers')
+            : db.collection('branches').doc(b.id).collection('teachers')),
+    read('payments', _colOfSchool(b.id, 'payments')),
+    read('expenses', _colOfSchool(b.id, 'expenses')),
+  ]);
+  for (final d in r[0]?.docs ?? const []) {
+    switch (_genderKey(d.data()['gender'])) {
+      case 'M':
+        f.stuM++;
+        break;
+      case 'F':
+        f.stuF++;
+        break;
+      default:
+        f.stuO++;
+    }
+  }
+  for (final d in r[1]?.docs ?? const []) {
+    final m = d.data();
+    final staff = '${m['role'] ?? ''}' == 'Staff';
+    switch (_genderKey(m['gender'])) {
+      case 'M':
+        staff ? f.staM++ : f.teaM++;
+        break;
+      case 'F':
+        staff ? f.staF++ : f.teaF++;
+        break;
+      default:
+        staff ? f.staO++ : f.teaO++;
+    }
+  }
+  double sum(QuerySnapshot<Map<String, dynamic>>? q) =>
+      (q?.docs ?? const []).fold<double>(0, (t, d) {
+        final a = d.data()['amount'];
+        return t + (a is num ? a.toDouble() : 0.0);
+      });
+  f.collected = sum(r[2]);
+  f.spent = sum(r[3]);
+  return f;
+}
+
+/// Totals across every school and the same figures for each school:
+/// students, teachers, other staff (male / female), money collected, expenses.
+class _SchoolsDashboard extends StatefulWidget {
+  final List<SchoolBranch> items;
+  const _SchoolsDashboard(this.items, {super.key});
+
+  @override
+  State<_SchoolsDashboard> createState() => _SchoolsDashboardState();
+}
+
+class _SchoolsDashboardState extends State<_SchoolsDashboard> {
+  late Future<List<_SchoolFigures>> _future = _load();
+
+  Future<List<_SchoolFigures>> _load() =>
+      Future.wait([for (final b in widget.items) _figuresOf(b)]);
+
+  Widget _num(String t, {bool bold = false, Color? color, double w = 46}) =>
+      SizedBox(
+        width: w,
+        child: Text(t,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: bold ? FontWeight.w800 : FontWeight.w500,
+                color: color)),
+      );
+
+  Widget _label(String t, {bool bold = false}) => Expanded(
+    child: Text(t,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: bold ? FontWeight.w800 : FontWeight.w500)),
+  );
+
+  Widget _section(String title, IconData icon, Color color, List<Widget> rows) =>
+      Card(
+        margin: const EdgeInsets.only(bottom: 8),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Icon(icon, size: 18, color: color),
+              const SizedBox(width: 8),
+              Text(title,
+                  style: TextStyle(
+                      fontSize: 14, fontWeight: FontWeight.w800, color: color)),
+            ]),
+            const Divider(height: 14),
+            ...rows,
+          ]),
+        ),
+      );
+
+  Widget _people(String title, IconData icon, Color color,
+      List<_SchoolFigures> l, int Function(_SchoolFigures) m,
+      int Function(_SchoolFigures) f, int Function(_SchoolFigures) o) {
+    int sum(int Function(_SchoolFigures) g) =>
+        l.fold<int>(0, (t, x) => t + g(x));
+    final tm = sum(m), tf = sum(f), to = sum(o);
+    return _section(title, icon, color, [
+      Row(children: [
+        _label(''),
+        _num('Male', color: Colors.black54),
+        _num('Female', color: Colors.black54),
+        _num('Total', color: Colors.black54),
+      ]),
+      const SizedBox(height: 2),
+      Row(children: [
+        _label('All schools', bold: true),
+        _num('$tm', bold: true),
+        _num('$tf', bold: true),
+        _num('${tm + tf + to}', bold: true, color: color),
+      ]),
+      const Divider(height: 10),
+      for (final x in l)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Row(children: [
+            _label(x.name),
+            _num('${m(x)}'),
+            _num('${f(x)}'),
+            _num('${m(x) + f(x) + o(x)}'),
+          ]),
+        ),
+    ]);
+  }
+
+  Widget _moneySection(String title, IconData icon, Color color,
+      List<_SchoolFigures> l, double Function(_SchoolFigures) g) {
+    final total = l.fold<double>(0, (t, x) => t + g(x));
+    return _section(title, icon, color, [
+      Row(children: [
+        _label('All schools', bold: true),
+        _num(_money(total), bold: true, color: color, w: 120),
+      ]),
+      const Divider(height: 10),
+      for (final x in l)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Row(children: [
+            _label(x.name),
+            _num(_money(g(x)), w: 120),
+          ]),
+        ),
+    ]);
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<List<_SchoolFigures>>(
+    future: _future,
+    builder: (context, snap) {
+      final header = Row(children: [
+        Expanded(
+          child: Text(
+              'Statistics of all schools${shownYear.isEmpty ? '' : ' · $shownYear'}',
+              style:
+              const TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+        ),
+        IconButton(
+          tooltip: 'Refresh',
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.refresh, size: 20),
+          onPressed: () => setState(() => _future = _load()),
+        ),
+      ]);
+      if (snap.hasError) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          header,
+          Text('Could not load the statistics: ${snap.error}',
+              style: const TextStyle(color: kRed)),
+          const SizedBox(height: 8),
+        ]);
+      }
+      if (!snap.hasData) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          header,
+          const LinearProgressIndicator(),
+          const SizedBox(height: 12),
+        ]);
+      }
+      final l = snap.data!;
+      final failed = [
+        for (final x in l)
+          if (x.failed.isNotEmpty) '${x.name} (${x.failed.join(', ')})'
+      ];
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        header,
+        _people('Students', Icons.school_outlined, kBlue, l, (x) => x.stuM,
+                (x) => x.stuF, (x) => x.stuO),
+        _people('Teachers', Icons.person_outline, const Color(0xFF16A085), l,
+                (x) => x.teaM, (x) => x.teaF, (x) => x.teaO),
+        _people('Other staff', Icons.badge_outlined, const Color(0xFF8E44AD), l,
+                (x) => x.staM, (x) => x.staF, (x) => x.staO),
+        _moneySection('Money collected', Icons.trending_up, kGreen, l,
+                (x) => x.collected),
+        _moneySection(
+            'Expenses', Icons.trending_down, kRed, l, (x) => x.spent),
+        if (failed.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text('Could not read: ${failed.join('; ')}',
+                style: const TextStyle(fontSize: 12, color: kRed)),
+          ),
+        const SizedBox(height: 4),
+      ]);
+    },
+  );
+}
+
 class _SchoolUserStats {
   final int total, admins;
   final Map<String, int> perSchool;
@@ -1904,7 +2177,7 @@ Future<void> showBranchDialog(BuildContext context) async {
                 final stats =
                 _SchoolUserStats.from(usnap.data, knownBranches.value);
                 return SizedBox(
-                  width: 420,
+                  width: 520,
                   child: SingleChildScrollView(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -1942,7 +2215,10 @@ Future<void> showBranchDialog(BuildContext context) async {
                                     branchId: null, title: 'All users')),
                           ),
                         ),
-                        const SizedBox(height: 6),
+                        const SizedBox(height: 10),
+                        _SchoolsDashboard(items,
+                            key: ValueKey(items.map((b) => b.id).join(','))),
+                        const SizedBox(height: 4),
                         for (final b in items)
                           ListTile(
                             dense: true,
