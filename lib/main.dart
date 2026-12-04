@@ -22096,6 +22096,65 @@ sub: true, matches: matches[s.id] ?? const []),
 );
 }
 
+/// Puts EVERY class of the exam on screen back to one whole class (1A-A,
+/// 1A-B ... become 1A again). Only this exam is changed: the other exams keep
+/// their own sections (each exam has its own division / undivision).
+Future<void> _undivideAll() async {
+final exam = appSettings.value.currentExam;
+final messenger = ScaffoldMessenger.of(context);
+final List<SectionInfo> secs;
+try {
+secs = await _service.watchSections().first;
+} catch (e) {
+messenger.showSnackBar(
+SnackBar(content: Text('Could not read the sections: $e')));
+return;
+}
+final divided = secs.where((x) => x.isSub).length;
+if (divided == 0) {
+messenger.showSnackBar(
+SnackBar(content: Text('No class of "$exam" is divided.')));
+return;
+}
+if (!mounted) return;
+final ok = await showDialog<bool>(
+context: context,
+builder: (ctx) => AlertDialog(
+title: Text('Undivide all classes of $exam?'),
+content: Text('The $divided divided sections of "$exam" become whole '
+'classes again (1A-A, 1A-B ... back to 1A) and their students go back '
+'to the class. The other exams keep their own sections. You can '
+'divide again later.'),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx, false),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () => Navigator.pop(ctx, true),
+child: const Text('Undivide')),
+],
+),
+);
+if (ok != true || !mounted) return;
+messenger.showSnackBar(const SnackBar(
+content: Text('Undividing the classes...'),
+duration: Duration(seconds: 30)));
+try {
+final moved = await ExamLayoutService.resetToUndivided();
+// keep it as the own layout of this exam
+await ExamLayoutService.save(exam);
+messenger.hideCurrentSnackBar();
+messenger.showSnackBar(SnackBar(
+content: Text('"$exam": $divided sections undivided'
+'${moved > 0 ? ', $moved students moved back to their class' : ''}.')));
+} catch (e) {
+messenger.hideCurrentSnackBar();
+messenger.showSnackBar(SnackBar(
+content: Text('Could not undivide: '
+'${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
 @override
 Widget build(BuildContext context) {
 final service = _service;
@@ -22141,13 +22200,29 @@ _SectionsTools(service: service),
 const SizedBox(width: 8),
 ],
 ),
-floatingActionButton: FloatingActionButton.extended(
+floatingActionButton: Column(
+mainAxisSize: MainAxisSize.min,
+crossAxisAlignment: CrossAxisAlignment.end,
+children: [
+// every class of this exam back to one whole class
+if (isSchoolAdmin)
+FloatingActionButton.extended(
+heroTag: 'undivideAll',
+onPressed: _undivideAll,
+icon: const Icon(Icons.call_merge),
+label: const Text('Undivide all'),
+),
+if (isSchoolAdmin) const SizedBox(height: 10),
+FloatingActionButton.extended(
+heroTag: 'divideClass',
 onPressed: () => showDialog(
 context: context,
 builder: (_) => DivideDialog(service: service),
 ),
 icon: const Icon(Icons.call_split),
 label: const Text('Divide class'),
+),
+],
 ),
 body: Column(
 children: [
