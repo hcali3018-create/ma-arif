@@ -34985,7 +34985,7 @@ int _page = 0;
 Widget build(BuildContext context) => Scaffold(
 body: IndexedStack(
 index: _page,
-children: const [_IncomeScreen(), ExpensesScreen()],
+children: const [_IncomeScreen(), ExpensesScreen(), SalariesScreen()],
 ),
 bottomNavigationBar: NavigationBar(
 selectedIndex: _page,
@@ -34995,13 +34995,27 @@ NavigationDestination(
 icon: Icon(Icons.trending_up), label: 'Income'),
 NavigationDestination(
 icon: Icon(Icons.trending_down), label: 'Expenses'),
+NavigationDestination(
+icon: Icon(Icons.badge_outlined), label: 'Salaries'),
 ],
 ),
 );
 }
 
+/// Money given to a teacher / staff member: linked to the person and to the
+/// month of salary it belongs to.
+const _kAdvance = 'Salary advance';
+const _kSalaryPay = 'Salary payment';
+bool _isStaffCat(String c) => c == _kAdvance || c == _kSalaryPay;
+
+String _monthName(String ym) {
+final d = DateTime.tryParse('$ym-01');
+return d == null ? ym : DateFormat('MMM yyyy').format(d);
+}
+
 const _expenseCategories = [
-'Salaries',
+_kAdvance,
+_kSalaryPay,
 'Utilities',
 'Supplies',
 'Maintenance',
@@ -35013,8 +35027,11 @@ const _expenseCategories = [
 class _Exp {
 final String id, title, category, method, note, date;
 final double amount;
+// salary advance / salary payment: who got it, and for which month's salary
+final String staffId, staffName, forMonth;
 const _Exp(this.id, this.title, this.category, this.method, this.note,
-this.date, this.amount);
+this.date, this.amount,
+{this.staffId = '', this.staffName = '', this.forMonth = ''});
 
 factory _Exp.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
 final m = d.data() ?? {};
@@ -35027,8 +35044,33 @@ d.id,
 '${m['note'] ?? ''}',
 '${m['date'] ?? ''}',
 a is num ? a.toDouble() : 0.0,
+staffId: '${m['staffId'] ?? ''}',
+staffName: '${m['staffName'] ?? ''}',
+forMonth: '${m['forMonth'] ?? ''}',
 );
 }
+}
+
+/// Saves (id == null: new) one expense document.
+Future<void> _writeExpense(
+CollectionReference<Map<String, dynamic>> col, Map<String, dynamic> r,
+[String? id]) {
+final uid = FirebaseAuth.instance.currentUser?.uid;
+final data = {
+...r,
+'updatedBy': uid,
+'updatedAt': FieldValue.serverTimestamp(),
+};
+final Future<void> save = id == null
+? col.doc().set({
+...data,
+'createdBy': uid,
+'createdAt': FieldValue.serverTimestamp(),
+})
+    : col.doc(id).update(data);
+return save.timeout(const Duration(seconds: 30), onTimeout: () {
+throw Exception('Saving timed out. Check the internet connection.');
+});
 }
 
 /// Everything the school spends: add, edit and delete expenses per month and
@@ -35047,6 +35089,22 @@ DateTime _month = DateTime(DateTime.now().year, DateTime.now().month);
 String _category = ''; // '' = every category
 late Stream<List<_Exp>> _expStream = _watchExp();
 late Stream<double> _incomeStream = _watchIncome();
+List<TeacherInfo> _teachers = const [];
+StreamSubscription<List<TeacherInfo>>? _teacherSub;
+
+@override
+void initState() {
+super.initState();
+_teacherSub = TeacherService().watch().listen((l) {
+if (mounted) setState(() => _teachers = l);
+}, onError: (_) {});
+}
+
+@override
+void dispose() {
+_teacherSub?.cancel();
+super.dispose();
+}
 
 static final _day = DateFormat('yyyy-MM-dd');
 String get _from => _day.format(DateTime(_month.year, _month.month, 1));
@@ -35092,29 +35150,12 @@ if (d != null) _setMonth(d);
 Future<void> _edit([_Exp? e]) async {
 final r = await showDialog<Map<String, dynamic>>(
 context: context,
-builder: (_) => _ExpenseDialog(existing: e),
+builder: (_) => _ExpenseDialog(existing: e, teachers: _teachers),
 );
 if (r == null || !mounted) return;
 final messenger = ScaffoldMessenger.of(context);
 try {
-final data = {
-...r,
-'updatedBy': FirebaseAuth.instance.currentUser?.uid,
-'updatedAt': FieldValue.serverTimestamp(),
-};
-final Future<void> save;
-if (e == null) {
-save = _col.doc().set({
-...data,
-'createdBy': FirebaseAuth.instance.currentUser?.uid,
-'createdAt': FieldValue.serverTimestamp(),
-});
-} else {
-save = _col.doc(e.id).update(data);
-}
-await save.timeout(const Duration(seconds: 30), onTimeout: () {
-throw Exception('Saving timed out. Check the internet connection.');
-});
+await _writeExpense(_col, r, e?.id);
 messenger.showSnackBar(
 SnackBar(content: Text(e == null ? 'Expense saved' : 'Expense updated')));
 } catch (err) {
@@ -35267,6 +35308,9 @@ style:
 const TextStyle(fontWeight: FontWeight.w700)),
 subtitle: Text([
 e.category,
+if (e.staffName.isNotEmpty) e.staffName,
+if (e.forMonth.isNotEmpty)
+'for ${_monthName(e.forMonth)}',
 e.date,
 if (e.method.isNotEmpty) e.method,
 if (e.note.isNotEmpty) e.note,
@@ -35299,7 +35343,18 @@ value: 'delete', child: Text('Delete')),
 /// Add / edit one expense. Pops with the data to save, or null.
 class _ExpenseDialog extends StatefulWidget {
 final _Exp? existing;
-const _ExpenseDialog({this.existing});
+final List<TeacherInfo> teachers;
+// used by the Salaries page to open the form already filled
+final String presetCategory, presetStaffId, presetMonth;
+final double? presetAmount;
+const _ExpenseDialog({
+this.existing,
+this.teachers = const [],
+this.presetCategory = '',
+this.presetStaffId = '',
+this.presetMonth = '',
+this.presetAmount,
+});
 
 @override
 State<_ExpenseDialog> createState() => _ExpenseDialogState();
@@ -35308,13 +35363,25 @@ State<_ExpenseDialog> createState() => _ExpenseDialogState();
 class _ExpenseDialogState extends State<_ExpenseDialog> {
 late final _title = TextEditingController(text: widget.existing?.title ?? '');
 late final _amount = TextEditingController(
-text: widget.existing == null
+text: widget.existing != null
+? NumberFormat('0.##').format(widget.existing!.amount)
+    : (widget.presetAmount == null
 ? ''
-    : NumberFormat('0.##').format(widget.existing!.amount));
+    : NumberFormat('0.##').format(widget.presetAmount)));
 late final _note = TextEditingController(text: widget.existing?.note ?? '');
 late String _cat = _expenseCategories.contains(widget.existing?.category)
 ? widget.existing!.category
-    : (widget.existing == null ? _expenseCategories.first : 'Other');
+    : (widget.existing == null
+? (_expenseCategories.contains(widget.presetCategory)
+? widget.presetCategory
+    : _expenseCategories.first)
+    : (widget.existing!.category.isEmpty
+? 'Other'
+    : widget.existing!.category));
+late String _staffId = widget.existing?.staffId ?? widget.presetStaffId;
+late String _forMonth = widget.existing?.forMonth.isNotEmpty == true
+? widget.existing!.forMonth
+    : widget.presetMonth;
 late String _method = widget.existing?.method ?? '';
 late DateTime _date = DateTime.tryParse(widget.existing?.date ?? '') ??
 DateTime.now();
@@ -35329,8 +35396,19 @@ super.dispose();
 }
 
 void _submit() {
-final title = _title.text.trim();
+final staff = _isStaffCat(_cat);
+TeacherInfo? person;
+for (final t in widget.teachers) {
+if (t.id == _staffId) person = t;
+}
+final title = _title.text.trim().isEmpty && staff && person != null
+? '$_cat - ${person.name}'
+    : _title.text.trim();
 final amount = double.tryParse(_amount.text.trim().replaceAll(',', ''));
+if (staff && person == null) {
+setState(() => _error = 'Choose the teacher / staff member.');
+return;
+}
 if (title.isEmpty) {
 setState(() => _error = 'Write what the money was spent on.');
 return;
@@ -35347,6 +35425,14 @@ Navigator.pop(context, {
 'date': DateFormat('yyyy-MM-dd').format(_date),
 'month': DateFormat('yyyy-MM').format(_date),
 'note': _note.text.trim(),
+// advance / salary: the person, and the month of salary it counts for
+'staffId': staff ? person!.id : '',
+'staffName': staff ? person!.name : '',
+'forMonth': staff
+? (_forMonth.isEmpty
+? DateFormat('yyyy-MM').format(_date)
+    : _forMonth)
+    : '',
 });
 }
 
@@ -35365,9 +35451,11 @@ child: Column(mainAxisSize: MainAxisSize.min, children: [
 TextField(
 controller: _title,
 textCapitalization: TextCapitalization.sentences,
-decoration: const InputDecoration(
-labelText: 'Description',
-border: OutlineInputBorder(),
+decoration: InputDecoration(
+labelText: _isStaffCat(_cat)
+? 'Description (optional)'
+    : 'Description',
+border: const OutlineInputBorder(),
 isDense: true),
 ),
 const SizedBox(height: 10),
@@ -35398,6 +35486,53 @@ DropdownMenuItem(value: _cat, child: Text(_cat)),
 ],
 onChanged: (v) => setState(() => _cat = v ?? _cat),
 ),
+if (_isStaffCat(_cat)) ...[
+const SizedBox(height: 10),
+DropdownButtonFormField<String>(
+isExpanded: true,
+value: widget.teachers.any((t) => t.id == _staffId)
+? _staffId
+    : null,
+decoration: const InputDecoration(
+labelText: 'Teacher / staff',
+border: OutlineInputBorder(),
+isDense: true),
+items: [
+for (final t in widget.teachers)
+DropdownMenuItem(
+value: t.id,
+child: Text('${t.name} · ${t.role}',
+overflow: TextOverflow.ellipsis)),
+],
+onChanged: (v) => setState(() => _staffId = v ?? ''),
+),
+const SizedBox(height: 10),
+Builder(builder: (_) {
+final base = DateFormat('yyyy-MM').format(_date);
+final cur = _forMonth.isEmpty ? base : _forMonth;
+final opts = <String>{
+for (var i = -3; i <= 3; i++)
+DateFormat('yyyy-MM')
+    .format(DateTime(_date.year, _date.month + i)),
+cur,
+}.toList()
+..sort();
+return DropdownButtonFormField<String>(
+value: cur,
+decoration: InputDecoration(
+labelText: _cat == _kAdvance
+? 'Deduct from the salary of'
+    : 'Salary of the month',
+border: const OutlineInputBorder(),
+isDense: true),
+items: [
+for (final m in opts)
+DropdownMenuItem(value: m, child: Text(_monthName(m))),
+],
+onChanged: (v) => setState(() => _forMonth = v ?? cur),
+);
+}),
+],
 const SizedBox(height: 10),
 DropdownButtonFormField<String>(
 value: _method.isEmpty ? null : _method,
@@ -35447,6 +35582,288 @@ FilledButton(onPressed: _submit, child: const Text('Save')),
 ],
 );
 }
+}
+
+
+/// Monthly salary of every teacher / staff member, with the advances given
+/// to them taken off, and a button to pay what is left.
+class SalariesScreen extends StatefulWidget {
+const SalariesScreen({super.key});
+
+@override
+State<SalariesScreen> createState() => _SalariesScreenState();
+}
+
+class _SalariesScreenState extends State<SalariesScreen> {
+final _expCol = FirebaseFirestore.instance.yearCol('expenses');
+final _salaryDoc = FirebaseFirestore.instance.settingsDoc('salaries');
+late final Stream<List<TeacherInfo>> _people = TeacherService().watch();
+late final Stream<Map<String, double>> _amounts =
+_salaryDoc.snapshots().map((d) {
+final raw = d.data()?['amounts'];
+return <String, double>{
+if (raw is Map)
+for (final e in raw.entries)
+'${e.key}': e.value is num ? (e.value as num).toDouble() : 0.0,
+};
+}).asBroadcastStream();
+DateTime _month = DateTime(DateTime.now().year, DateTime.now().month);
+late Stream<List<_Exp>> _exps = _watch();
+
+String get _key => DateFormat('yyyy-MM').format(_month);
+
+Stream<List<_Exp>> _watch() => _expCol
+    .where('forMonth', isEqualTo: _key)
+    .snapshots()
+    .map((q) => [for (final d in q.docs) _Exp.fromDoc(d)])
+    .asBroadcastStream();
+
+void _setMonth(DateTime m) => setState(() {
+_month = DateTime(m.year, m.month);
+_exps = _watch();
+});
+
+Future<void> _setSalary(TeacherInfo t, double current) async {
+final c = TextEditingController(
+text: current > 0 ? NumberFormat('0.##').format(current) : '');
+final v = await showDialog<double>(
+context: context,
+builder: (ctx) => AlertDialog(
+title: Text('Monthly salary of ${t.name}'),
+content: TextField(
+controller: c,
+autofocus: true,
+keyboardType: const TextInputType.numberWithOptions(decimal: true),
+decoration: const InputDecoration(
+labelText: 'Salary per month',
+border: OutlineInputBorder(),
+isDense: true),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () => Navigator.pop(
+ctx, double.tryParse(c.text.trim().replaceAll(',', '')) ?? -1),
+child: const Text('Save'),
+),
+],
+),
+);
+c.dispose();
+if (v == null || v < 0 || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await _salaryDoc.set({
+'amounts': {t.id: v}
+}, SetOptions(merge: true));
+} catch (e) {
+messenger.showSnackBar(SnackBar(content: Text('Could not save: $e')));
+}
+}
+
+Future<void> _give(TeacherInfo t, List<TeacherInfo> all, String category,
+double? amount) async {
+final r = await showDialog<Map<String, dynamic>>(
+context: context,
+builder: (_) => _ExpenseDialog(
+teachers: all,
+presetCategory: category,
+presetStaffId: t.id,
+presetMonth: _key,
+presetAmount: amount,
+),
+);
+if (r == null || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await _writeExpense(_expCol, r);
+messenger.showSnackBar(const SnackBar(content: Text('Saved')));
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content:
+Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
+Widget _stat(String label, String value, Color color) => Expanded(
+child: Column(children: [
+Text(value,
+style: TextStyle(
+fontSize: 15, fontWeight: FontWeight.w800, color: color)),
+const SizedBox(height: 2),
+Text(label, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+]),
+);
+
+@override
+Widget build(BuildContext context) => Scaffold(
+appBar: AppBar(title: const Text('Salaries')),
+body: Align(
+alignment: Alignment.topCenter,
+child: ConstrainedBox(
+constraints: const BoxConstraints(maxWidth: 720),
+child: StreamBuilder<List<TeacherInfo>>(
+stream: _people,
+builder: (context, ps) => StreamBuilder<Map<String, double>>(
+stream: _amounts,
+builder: (context, as) => StreamBuilder<List<_Exp>>(
+stream: _exps,
+builder: (context, es) {
+final err = ps.error ?? as.error ?? es.error;
+if (err != null) {
+return Padding(
+padding: const EdgeInsets.all(16),
+child: Text('Could not load salaries: $err',
+style: const TextStyle(color: kRed)),
+);
+}
+if (!ps.hasData || !as.hasData || !es.hasData) {
+return const Center(child: CircularProgressIndicator());
+}
+final people = ps.data!;
+final amounts = as.data!;
+final advance = <String, double>{};
+final paid = <String, double>{};
+for (final e in es.data!) {
+if (e.category == _kAdvance) {
+advance[e.staffId] = (advance[e.staffId] ?? 0) + e.amount;
+} else if (e.category == _kSalaryPay) {
+paid[e.staffId] = (paid[e.staffId] ?? 0) + e.amount;
+}
+}
+double sum(Iterable<double> l) =>
+l.fold<double>(0, (a, b) => a + b);
+final tSalary = sum([
+for (final t in people) amounts[t.id] ?? 0.0
+]);
+final tAdv = sum([
+for (final t in people) advance[t.id] ?? 0.0
+]);
+final tPaid = sum([
+for (final t in people) paid[t.id] ?? 0.0
+]);
+return ListView(
+padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+children: [
+Row(children: [
+IconButton(
+onPressed: () => _setMonth(
+DateTime(_month.year, _month.month - 1)),
+icon: const Icon(Icons.chevron_left)),
+Expanded(
+child: Center(
+child: Text(
+DateFormat('MMMM yyyy').format(_month),
+style: const TextStyle(
+fontSize: 16, fontWeight: FontWeight.w700)),
+),
+),
+IconButton(
+onPressed: () => _setMonth(
+DateTime(_month.year, _month.month + 1)),
+icon: const Icon(Icons.chevron_right)),
+]),
+Card(
+child: Padding(
+padding: const EdgeInsets.symmetric(vertical: 14),
+child: Row(children: [
+_stat('Salaries', _money(tSalary), Colors.black87),
+_stat('Advances', _money(tAdv), kRed),
+_stat('Paid', _money(tPaid), kGreen),
+_stat('Remaining',
+_money(tSalary - tAdv - tPaid), kRed),
+]),
+),
+),
+if (people.isEmpty)
+const Padding(
+padding: EdgeInsets.all(32),
+child: Center(
+child: Text(
+'No teachers or staff yet. Add them in Teachers.',
+style: TextStyle(color: Colors.black54))),
+),
+for (final t in people)
+Builder(builder: (_) {
+final sal = amounts[t.id] ?? 0.0;
+final adv = advance[t.id] ?? 0.0;
+final pd = paid[t.id] ?? 0.0;
+final due = sal - adv - pd;
+final String status;
+final Color color;
+if (sal <= 0) {
+status = 'Set salary';
+color = Colors.black54;
+} else if (due > 0.004) {
+status = 'Due ${_money(due)}';
+color = kRed;
+} else if (due < -0.004) {
+status = 'Over by ${_money(-due)}';
+color = kRed;
+} else {
+status = 'Paid';
+color = kGreen;
+}
+return Card(
+child: ListTile(
+onTap: () => _setSalary(t, sal),
+title: Text(t.name,
+style: const TextStyle(
+fontWeight: FontWeight.w700)),
+subtitle: Text([
+t.role,
+'Salary ${_money(sal)}',
+if (adv > 0) 'Advances -${_money(adv)}',
+if (pd > 0) 'Paid ${_money(pd)}',
+].join(' · ')),
+trailing:
+Row(mainAxisSize: MainAxisSize.min, children: [
+Text(status,
+style: TextStyle(
+fontWeight: FontWeight.w800,
+color: color)),
+PopupMenuButton<String>(
+onSelected: (v) {
+if (v == 'salary') {
+_setSalary(t, sal);
+} else if (v == 'advance') {
+_give(t, people, _kAdvance, null);
+} else if (due > 0) {
+_give(t, people, _kSalaryPay, due);
+} else {
+ScaffoldMessenger.of(context)
+    .showSnackBar(const SnackBar(
+content: Text(
+'Nothing left to pay this month.')));
+}
+},
+itemBuilder: (_) => const [
+PopupMenuItem(
+value: 'salary',
+child: Text('Set monthly salary')),
+PopupMenuItem(
+value: 'advance',
+child: Text('Give advance')),
+PopupMenuItem(
+value: 'pay',
+child: Text('Pay remaining salary')),
+],
+),
+]),
+),
+);
+}),
+],
+);
+},
+),
+),
+),
+),
+),
+);
 }
 
 // ======================= FINANCE REPORT =======================
