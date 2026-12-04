@@ -805,6 +805,10 @@ final ValueNotifier<bool> branchReady = ValueNotifier<bool>(false);
 String _branchUid = '';
 bool _meAdmin = false;
 String _meBranch = ''; // the school an administrator assigned to this person
+/// Every school this person may open ('' = the main school). One entry for
+/// most people; an administrator can give a person several schools.
+final ValueNotifier<List<String>> myBranches =
+ValueNotifier<List<String>>(const []);
 String _adoptedBranch = ''; // school taken from the person's teacher record
 String _meViewBranch = ''; // the school an administrator is looking at
 StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _branchListSub;
@@ -849,8 +853,34 @@ Future<void> loadBranches() async {
 /// Works out which school this person opens: the administrator opens the one
 /// they picked last, everybody else the one they were assigned.
 void _resolveBranch() {
-  final want = _meAdmin ? _meViewBranch : _meBranch;
+  final String want;
+  if (_meAdmin) {
+    want = _meViewBranch;
+  } else if (myBranches.value.length > 1) {
+    // several schools: the one picked last, else the first one
+    want = myBranches.value.contains(_meViewBranch)
+        ? _meViewBranch
+        : myBranches.value.first;
+  } else {
+    want = _meBranch;
+  }
   _openBranch(knownBranches.value.any((b) => b.id == want) ? want : '');
+}
+
+/// The schools saved on a person's profile (`branches`, with `branch` as the
+/// first / main one). Old profiles only have `branch`.
+List<String> _branchesOfProfile(Map<String, dynamic>? m) {
+  final out = <String>[];
+  final raw = m?['branches'];
+  if (raw is List) {
+    for (final e in raw) {
+      var id = '$e'.trim();
+      if (id == _mainKey) id = '';
+      if (!out.contains(id)) out.add(id);
+    }
+  }
+  if (out.isEmpty) out.add('${m?['branch'] ?? ''}'.trim());
+  return out;
 }
 
 /// A teacher / staff account that has no school saved yet (never assigned by
@@ -869,6 +899,7 @@ Future<void> _adoptBranchFromTeacherRecord(
   if (id.isEmpty) return;
   _adoptedBranch = id;
   _meBranch = id;
+  myBranches.value = [id];
   try {
     await FirebaseFirestore.instance
         .collection('users')
@@ -892,6 +923,7 @@ Future<void> startBranchSync() async {
     final m = me.data();
     _meAdmin = m == null || m['role'] == 'admin';
     _meBranch = '${m?['branch'] ?? ''}'.trim();
+    myBranches.value = _branchesOfProfile(m);
     _meViewBranch = '${m?['viewBranch'] ?? ''}'.trim();
     if (!_meAdmin && _meBranch.isEmpty) {
       try {
@@ -922,6 +954,7 @@ Future<void> startBranchSync() async {
     final m = d.data();
     _meAdmin = m == null || m['role'] == 'admin';
     _meBranch = '${m?['branch'] ?? ''}'.trim();
+    myBranches.value = _branchesOfProfile(m);
     if (_meBranch.isEmpty &&
         _adoptedBranch.isNotEmpty &&
         !(m?.containsKey('branch') ?? false)) {
@@ -944,6 +977,7 @@ void resetBranchSession() {
   _branchUid = '';
   _meAdmin = false;
   _meBranch = '';
+  myBranches.value = const [];
   _adoptedBranch = '';
   _meViewBranch = '';
   branchReady.value = false;
@@ -992,7 +1026,7 @@ void _clearScopeCaches() {
 /// Administrator: look at / work in another school. Remembered on the
 /// administrator's own profile.
 Future<void> switchMyBranch(String id) async {
-  if (!isSystemAdmin) return;
+  if (!isSystemAdmin && !myBranches.value.contains(id)) return;
   _meViewBranch = id;
   _resolveBranch();
   final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -1092,14 +1126,34 @@ Future<String?> removeBranch(String id) async {
   try {
     if (activeBranch.value == id) await switchMyBranch('');
     final db = FirebaseFirestore.instance;
-    final us = await db.collection('users').where('branch', isEqualTo: id).get();
-    for (var i = 0; i < us.docs.length; i += 400) {
+    final us = await db.collection('users').get();
+    final hit = [
+      for (final d in us.docs)
+        if ('${d.data()['branch'] ?? ''}'.trim() == id ||
+            (d.data()['branches'] is List &&
+                (d.data()['branches'] as List).contains(id)))
+          d
+    ];
+    for (var i = 0; i < hit.length; i += 400) {
       final b = db.batch();
-      for (final d in us.docs.skip(i).take(400)) {
-        b.update(d.reference, {
-          'branch': FieldValue.delete(),
-          'branchAdmin': FieldValue.delete(),
-        });
+      for (final d in hit.skip(i).take(400)) {
+        final rest = [
+          for (final x in _branchesOfProfile(d.data()))
+            if (x != id) x
+        ];
+        if (rest.isEmpty) {
+          b.update(d.reference, {
+            'branch': FieldValue.delete(),
+            'branches': FieldValue.delete(),
+            'branchAdmin': FieldValue.delete(),
+          });
+        } else {
+          b.update(d.reference, {
+            'branch': rest.first,
+            'branches': [for (final x in rest) x.isEmpty ? _mainKey : x],
+            if (rest.first.isEmpty) 'branchAdmin': FieldValue.delete(),
+          });
+        }
       }
       await b.commit();
     }
@@ -1121,8 +1175,27 @@ Future<void> setUserBranch(String uid, String id) async {
   await FirebaseFirestore.instance.collection('users').doc(uid).set({
     // '' = the main school (kept, so it is not mistaken for "never assigned")
     'branch': id,
+    'branches': [id.isEmpty ? _mainKey : id],
     // the main school has the (system) administrator, not a branch admin
     if (id.isEmpty) 'branchAdmin': FieldValue.delete(),
+  }, SetOptions(merge: true));
+}
+
+/// Marker saved in `branches` for the main school (an empty text in a list
+/// is easy to lose).
+const _mainKey = '_main';
+
+/// Gives a person (not an administrator) to one OR MANY schools ('' = the main
+/// school). The first one is the main school of the person (`branch`).
+Future<void> setUserBranches(String uid, List<String> ids) async {
+  if (!isSystemAdmin) return;
+  final list = ids.isEmpty ? <String>[''] : [...ids];
+  await FirebaseFirestore.instance.collection('users').doc(uid).set({
+    'branches': [for (final i in list) i.isEmpty ? _mainKey : i],
+    'branch': list.first,
+    // only the main school (no branch) has no branch admin
+    if (list.length == 1 && list.first.isEmpty)
+      'branchAdmin': FieldValue.delete(),
   }, SetOptions(merge: true));
 }
 
@@ -1138,7 +1211,7 @@ Future<void> setUserRole(String uid, String role) async {
 /// True when this account belongs to the school that is open (accounts that
 /// were never assigned to a school belong to the main school).
 bool _userInOpenSchool(Map<String, dynamic> m) =>
-    '${m['branch'] ?? ''}'.trim() == activeBranch.value;
+    _userBranches(m, knownBranches.value).contains(activeBranch.value);
 
 /// Makes a person the administrator of the school they are assigned to (or
 /// takes it away again).
@@ -1155,6 +1228,7 @@ Future<void> assignBranchAdmin(String uid, String id) async {
   if (!isSystemAdmin || id.isEmpty) return;
   await FirebaseFirestore.instance.collection('users').doc(uid).set({
     'branch': id,
+    'branches': [id],
     'branchAdmin': true,
   }, SetOptions(merge: true));
 }
@@ -1207,6 +1281,7 @@ Future<String?> createBranchAdmin({
       'name': nm,
       'email': em,
       'branch': branchId,
+      'branches': [branchId],
       'branchAdmin': true,
       'approved': true,
       'createdAt': FieldValue.serverTimestamp(),
@@ -1469,6 +1544,162 @@ String _schoolOfUser(Map<String, dynamic> m, List<SchoolBranch> branches) {
   return branches.any((x) => x.id == b) ? b : '';
 }
 
+/// EVERY school an account belongs to ('' = the main school). Accounts that
+/// were only given one school (the `branch` field) belong to just that one.
+List<String> _userBranches(
+    Map<String, dynamic> m, List<SchoolBranch> branches) {
+  final out = <String>[];
+  final raw = m['branches'];
+  if (raw is List) {
+    for (final e in raw) {
+      var id = '$e'.trim();
+      if (id == _mainKey) id = '';
+      if (id.isNotEmpty && !branches.any((x) => x.id == id)) continue;
+      if (!out.contains(id)) out.add(id);
+    }
+  }
+  if (out.isEmpty) out.add(_schoolOfUser(m, branches));
+  return out;
+}
+
+/// Choose the schools of one person (tick as many as needed). null = cancelled.
+Future<List<String>?> _pickSchools(
+    BuildContext context, List<String> current, String who) {
+  return showDialog<List<String>>(
+    context: context,
+    builder: (ctx) {
+      final sel = {...current};
+      return StatefulBuilder(
+        builder: (ctx, setD) {
+          final items = [
+            SchoolBranch('', mainSchoolName.value),
+            ...knownBranches.value
+          ];
+          return AlertDialog(
+            title: Text('Schools of $who'),
+            content: SizedBox(
+              width: 360,
+              child: SingleChildScrollView(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: EdgeInsets.only(bottom: 6),
+                      child: Text(
+                          'Tick every school this person works in. The first '
+                              'one ticked in the list is the school opened at '
+                              'sign-in; the person can switch between them.',
+                          style:
+                          TextStyle(fontSize: 12.5, color: Colors.black54)),
+                    ),
+                  ),
+                  for (final b in items)
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      value: sel.contains(b.id),
+                      title: Text(b.name),
+                      onChanged: (v) => setD(() {
+                        if (v == true) {
+                          sel.add(b.id);
+                        } else {
+                          sel.remove(b.id);
+                        }
+                      }),
+                    ),
+                ]),
+              ),
+            ),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel')),
+              FilledButton(
+                onPressed: sel.isEmpty
+                    ? null
+                    : () => Navigator.pop(ctx, [
+                  // keep the order of the school list
+                  for (final b in items)
+                    if (sel.contains(b.id)) b.id
+                ]),
+                child: const Text('Save'),
+              ),
+            ],
+          );
+        },
+      );
+    },
+  );
+}
+
+/// Button that shows the schools of a person and opens the picker.
+Widget _userSchoolsButton(BuildContext context, String uid,
+    Map<String, dynamic> m, List<SchoolBranch> branches) {
+  final ids = _userBranches(m, branches);
+  String nameOf(String id) => id.isEmpty
+      ? mainSchoolName.value
+      : branches.firstWhere((b) => b.id == id).name;
+  final who = '${m['name'] ?? ''}'.trim().isNotEmpty
+      ? '${m['name']}'.trim()
+      : '${m['email'] ?? ''}'.trim();
+  return OutlinedButton.icon(
+    style: OutlinedButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 8)),
+    icon: const Icon(Icons.apartment_rounded, size: 16),
+    label: Text(
+        ids.length == 1 ? nameOf(ids.first) : ids.map(nameOf).join(', '),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis),
+    onPressed: () async {
+      final r = await _pickSchools(context, ids, who);
+      if (r == null) return;
+      try {
+        await setUserBranches(uid, r);
+      } catch (e) {
+        if (!context.mounted) return;
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text('Could not save: $e')));
+      }
+    },
+  );
+}
+
+/// A person with several schools: choose the one to work in now.
+Future<void> showMyBranchPicker(BuildContext context) async {
+  final ids = [
+    for (final id in myBranches.value)
+      if (id.isEmpty || knownBranches.value.any((b) => b.id == id)) id
+  ];
+  final picked = await showDialog<String>(
+    context: context,
+    builder: (ctx) => SimpleDialog(
+      title: const Text('Switch school'),
+      children: [
+        for (final id in ids)
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, id),
+            child: Row(children: [
+              Icon(
+                  id == activeBranch.value
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                  size: 18),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(id.isEmpty
+                    ? mainSchoolName.value
+                    : knownBranches.value.firstWhere((b) => b.id == id).name),
+              ),
+            ]),
+          ),
+      ],
+    ),
+  );
+  if (picked != null) await switchMyBranch(picked);
+}
+
 /// Number of accounts in every school (for the Schools dialog). System
 /// administrators work in all schools, so they are counted in the total only.
 class _SchoolUserStats {
@@ -1489,8 +1720,9 @@ class _SchoolUserStats {
         admins++;
         continue;
       }
-      final id = _schoolOfUser(m, branches);
-      per[id] = (per[id] ?? 0) + 1;
+      for (final id in _userBranches(m, branches)) {
+        per[id] = (per[id] ?? 0) + 1;
+      }
     }
     return _SchoolUserStats(total, admins, per);
   }
@@ -1538,7 +1770,9 @@ class _SchoolUsersDialogState extends State<_SchoolUsersDialog> {
               if (widget.branchId != null) {
                 // administrators work in every school: not listed per school
                 if (role == 'admin') continue;
-                if (_schoolOfUser(m, branches) != widget.branchId) continue;
+                if (!_userBranches(m, branches).contains(widget.branchId)) {
+                  continue;
+                }
               }
               all.add({...m, '_uid': d.id});
             }
@@ -1617,39 +1851,9 @@ class _SchoolUsersDialogState extends State<_SchoolUsersDialog> {
                           style: TextStyle(
                               fontSize: 12.5, color: Colors.black54))
                           : SizedBox(
-                        width: 150,
-                        child: DropdownButton<String>(
-                          isExpanded: true,
-                          isDense: true,
-                          underline: const SizedBox.shrink(),
-                          value: _schoolOfUser(m, branches),
-                          items: [
-                            DropdownMenuItem(
-                                value: '',
-                                child: Text(mainSchoolName.value,
-                                    overflow:
-                                    TextOverflow.ellipsis)),
-                            for (final b in branches)
-                              DropdownMenuItem(
-                                  value: b.id,
-                                  child: Text(b.name,
-                                      overflow:
-                                      TextOverflow.ellipsis)),
-                          ],
-                          onChanged: (v) async {
-                            if (v == null) return;
-                            try {
-                              await setUserBranch(
-                                  '${m['_uid']}', v);
-                            } catch (e) {
-                              if (!mounted) return;
-                              ScaffoldMessenger.maybeOf(context)
-                                  ?.showSnackBar(SnackBar(
-                                  content: Text(
-                                      'Could not save: $e')));
-                            }
-                          },
-                        ),
+                        width: 190,
+                        child: _userSchoolsButton(
+                            context, '${m['_uid']}', m, branches),
                       ),
                     );
                   },
@@ -2058,25 +2262,8 @@ class _BranchPeopleDialogState extends State<_BranchPeopleDialog> {
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  DropdownButton<String>(
-                                    isExpanded: true,
-                                    isDense: true,
-                                    underline: const SizedBox.shrink(),
-                                    value: value,
-                                    items: [
-                                      DropdownMenuItem(
-                                          value: '',
-                                          child: Text(mainSchoolName.value,
-                                              overflow: TextOverflow.ellipsis)),
-                                      for (final b in branches)
-                                        DropdownMenuItem(
-                                            value: b.id,
-                                            child: Text(b.name,
-                                                overflow: TextOverflow.ellipsis)),
-                                    ],
-                                    onChanged: (v) =>
-                                        _run(() => setUserBranch(uid, v ?? '')),
-                                  ),
+                                  _userSchoolsButton(
+                                      context, uid, m, branches),
                                   if (role != 'student') ...[
                                     // Tick 1: administrator of this school
                                     Row(mainAxisSize: MainAxisSize.min, children: [
@@ -12543,11 +12730,14 @@ class _BranchSwitchButtonState extends State<_BranchSwitchButton> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return AnimatedBuilder(
-      animation: Listenable.merge([knownBranches, activeBranch, mainSchoolName]),
+      animation: Listenable.merge(
+          [knownBranches, activeBranch, mainSchoolName, myBranches]),
       builder: (_, __) {
         if (!_admin && knownBranches.value.isEmpty) {
           return const SizedBox.shrink();
         }
+        final multi = myBranches.value.length > 1;
+        final sys = _admin && isSystemAdmin;
         final other = activeBranch.value.isNotEmpty;
         final label = Row(mainAxisSize: MainAxisSize.min, children: [
           Icon(Icons.apartment_rounded,
@@ -12563,15 +12753,17 @@ class _BranchSwitchButtonState extends State<_BranchSwitchButton> {
                     color: other ? cs.primary : cs.onSurface)),
           ),
         ]);
-        if (!_admin) {
+        if (!_admin && !multi) {
           return Padding(padding: const EdgeInsets.only(top: 2), child: label);
         }
-        final none = knownBranches.value.isEmpty;
+        final none = knownBranches.value.isEmpty && !multi;
         return Padding(
           padding: const EdgeInsets.only(top: 2),
           child: InkWell(
             borderRadius: BorderRadius.circular(6),
-            onTap: () => showBranchDialog(context),
+            onTap: () => sys || !multi
+                ? showBranchDialog(context)
+                : showMyBranchPicker(context),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               Flexible(child: label),
               const SizedBox(width: 8),
@@ -43766,6 +43958,7 @@ keep['role'] = m['role'];
 if (m['access'] is List) keep['access'] = m['access'];
 final pb = '${m['branch'] ?? ''}'.trim();
 if (pb.isNotEmpty) keep['branch'] = pb;
+if (m['branches'] is List) keep['branches'] = m['branches'];
 if (m['branchAdmin'] == true) keep['branchAdmin'] = true;
 }
 } catch (_) {}
