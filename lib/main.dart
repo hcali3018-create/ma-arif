@@ -26337,13 +26337,15 @@ State<_StudentFinanceBody> createState() => _StudentFinanceBodyState();
 }
 
 class _StudentFinanceBodyState extends State<_StudentFinanceBody> {
-late final Future<({double fee, Stream<List<_Pay>> stream})> _info = _load();
+late final Future<({double fee, DateTime? since, Stream<List<_Pay>> stream})> _info = _load();
 
-Future<({double fee, Stream<List<_Pay>> stream})> _load() async {
+Future<({double fee, DateTime? since, Stream<List<_Pay>> stream})> _load() async {
 final fs = FirebaseFirestore.instance;
 var fee = 0.0;
+DateTime? since;
 try {
 final st = await fs.yearCol('students').doc(widget.studentId).get();
+since = (st.data()?['createdAt'] as Timestamp?)?.toDate();
 final sid = '${st.data()?['sectionId'] ?? ''}';
 if (sid.isNotEmpty) {
 final sec = await fs.yearCol('sections').doc(sid).get();
@@ -26363,7 +26365,7 @@ final stream = fs
     .where('studentId', whereIn: ids)
     .snapshots()
     .map((q) => [for (final d in q.docs) _Pay.fromDoc(d)]);
-return (fee: fee, stream: stream);
+return (fee: fee, since: since, stream: stream);
 }
 
 Widget _stat(String label, String value, Color color) => Expanded(
@@ -26397,13 +26399,14 @@ TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: c)),
 
 @override
 Widget build(BuildContext context) {
-return FutureBuilder<({double fee, Stream<List<_Pay>> stream})>(
+return FutureBuilder<({double fee, DateTime? since, Stream<List<_Pay>> stream})>(
 future: _info,
 builder: (context, info) {
 if (!info.hasData) {
 return const Center(child: CircularProgressIndicator());
 }
 final fee = info.data!.fee;
+final since = info.data!.since;
 return StreamBuilder<List<_Pay>>(
 stream: info.data!.stream,
 builder: (context, snap) {
@@ -26431,6 +26434,11 @@ var y = now.year, m = now.month;
 if (keys.isNotEmpty) {
 y = int.tryParse(keys.first.substring(0, 4)) ?? now.year;
 m = int.tryParse(keys.first.substring(5, 7)) ?? now.month;
+}
+// charged from the month the student was added, even without a record
+if (since != null && since.year * 12 + since.month < y * 12 + m) {
+y = since.year;
+m = since.month;
 }
 final months = <String>[];
 while (y * 12 + m <= now.year * 12 + now.month &&
@@ -35399,22 +35407,6 @@ _kv('Current due', _money(widget.currDue),
 color: widget.currDue > 0 ? kRed : kGreen),
 const SizedBox(height: 8),
 TextField(
-controller: _addPrev,
-keyboardType: const TextInputType.numberWithOptions(decimal: true),
-inputFormatters: const [_MoneyFormatter()],
-decoration: const InputDecoration(
-labelText: 'Add previous balance (optional)',
-helperText: 'Money the student owed before this month',
-border: OutlineInputBorder(),
-isDense: true,
-),
-onChanged: (_) => setState(() {
-_error = null;
-if (!_amountEdited) _amount.text = _commaNum(_total);
-}),
-),
-const SizedBox(height: 10),
-TextField(
 controller: _discount,
 keyboardType: const TextInputType.numberWithOptions(decimal: true),
 inputFormatters: const [_MoneyFormatter()],
@@ -35747,11 +35739,27 @@ final openCharge = all
 final openDue = openCharge - (settled[_kOpening] ?? 0);
 if (openDue > 0) prev.add((month: _kOpening, due: openDue));
 if (fee > 0) {
-final earlier = [for (final p in all) if (p.month.compareTo(cur) < 0) p.month]
-..sort();
+// The previous balance is automatic: every month from the month the
+// student was added (or the first payment, if earlier) up to the month
+// before this one is charged the fee, minus what was paid / forgiven.
+final earlier = [
+for (final p in all)
+if (p.month.length == 7 && p.month.compareTo(cur) < 0) p.month
+]..sort();
+var startIdx = 0;
 if (earlier.isNotEmpty) {
-var y = int.tryParse(earlier.first.substring(0, 4)) ?? 0;
-var m = int.tryParse(earlier.first.substring(5, 7)) ?? 0;
+final ey = int.tryParse(earlier.first.substring(0, 4)) ?? 0;
+final em = int.tryParse(earlier.first.substring(5, 7)) ?? 0;
+if (ey > 0 && em > 0) startIdx = ey * 12 + em;
+}
+final added = s.createdAt;
+if (added != null) {
+final ci = added.year * 12 + added.month;
+if (startIdx == 0 || ci < startIdx) startIdx = ci;
+}
+if (startIdx > 0 && curIndex - startIdx <= 120) {
+var y = (startIdx - 1) ~/ 12;
+var m = startIdx - y * 12;
 while (y > 0 && m > 0 && y * 12 + m < curIndex) {
 final k = '$y-${m.toString().padLeft(2, '0')}';
 final due = fee - (settled[k] ?? 0);
