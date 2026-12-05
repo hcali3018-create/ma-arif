@@ -667,11 +667,351 @@ Future<void> addYear(String year) async {
   } catch (_) {}
 }
 
+// ---- Edit / delete an academic year (system administrator only) ----------
+
+/// Every collection that lives inside one academic year (see yearCol).
+const List<String> _yearCollections = [
+  'assignmentFiles',
+  'assignments',
+  'attendance',
+  'cheating',
+  'classNumbers',
+  'dailyAttendance',
+  'deletedSections',
+  'deletedStudents',
+  'discipline',
+  'examLayouts',
+  'exams',
+  'expenses',
+  'files',
+  'lessonPlans',
+  'notifications',
+  'payments',
+  'results',
+  'schemesOfWork',
+  'sections',
+  'studentLeaves',
+  'studentLog',
+  'students',
+  'subjectStatus',
+];
+
+/// Deletes every document of a collection (in batches).
+Future<void> _wipeCollection(CollectionReference<Map<String, dynamic>> c) async {
+  while (true) {
+    final snap = await c.limit(400).get();
+    if (snap.docs.isEmpty) return;
+    final b = FirebaseFirestore.instance.batch();
+    for (final d in snap.docs) {
+      b.delete(d.reference);
+    }
+    await b.commit();
+    if (snap.docs.length < 400) return;
+  }
+}
+
+/// Copies every document of a collection to another place (same ids).
+Future<void> _copyCollection(CollectionReference<Map<String, dynamic>> src,
+    CollectionReference<Map<String, dynamic>> dst) async {
+  DocumentSnapshot<Map<String, dynamic>>? last;
+  while (true) {
+    Query<Map<String, dynamic>> q =
+    src.orderBy(FieldPath.documentId).limit(400);
+    if (last != null) q = q.startAfterDocument(last);
+    final snap = await q.get();
+    if (snap.docs.isEmpty) return;
+    final b = FirebaseFirestore.instance.batch();
+    for (final d in snap.docs) {
+      b.set(dst.doc(d.id), d.data());
+    }
+    await b.commit();
+    last = snap.docs.last;
+    if (snap.docs.length < 400) return;
+  }
+}
+
+/// Administrator: rename an academic year (2026-2027 -> 2027-2028 ...).
+/// All the data of that year is moved to the new name, for the main school
+/// and for every branch. Renaming the original (base) year only changes its
+/// name: the main school's records stay where they are.
+Future<void> renameYear(String from, String to) async {
+  if (!isSystemAdmin) throw Exception('Only the administrator can do this');
+  final f = from.trim();
+  final t = to.trim();
+  if (!validYearName(t)) throw Exception('Use the form 2027-2028');
+  if (t == f) return;
+  if (knownYears.value.contains(t)) throw Exception('$t already exists');
+  final db = FirebaseFirestore.instance;
+  final isBase = f == baseYear.value;
+  final branches = await db.collection('branches').get();
+
+  // 1. copy the data to the new name
+  final pairs = <List<DocumentReference<Map<String, dynamic>>>>[
+    if (!isBase) [db.collection('years').doc(f), db.collection('years').doc(t)],
+    for (final b in branches.docs)
+      [
+        b.reference.collection('years').doc(f),
+        b.reference.collection('years').doc(t)
+      ],
+  ];
+  for (final p in pairs) {
+    for (final n in _yearCollections) {
+      await _copyCollection(p[0].collection(n), p[1].collection(n));
+    }
+  }
+
+  // 2. the list of years / base year / the school's active year
+  final yearsRef = db.collection('settings').doc('years');
+  final m = (await yearsRef.get()).data() ?? {};
+  final list = <String>{
+    for (final e in (m['list'] is List ? m['list'] as List : const []))
+      if ('$e'.trim().isNotEmpty) '$e'.trim() == f ? t : '$e'.trim(),
+    if (isBase) t,
+  }.toList()
+    ..sort((a, b) => b.compareTo(a));
+  await yearsRef.set({
+    'list': list,
+    if (isBase) 'base': t,
+    if ('${m['active'] ?? ''}'.trim() == f) 'active': t,
+  }, SetOptions(merge: true));
+  for (final b in branches.docs) {
+    final ref = b.reference.collection('settings').doc('year');
+    final d = await ref.get();
+    if ('${d.data()?['active'] ?? ''}'.trim() == f) {
+      await ref.set({'active': t}, SetOptions(merge: true));
+    }
+  }
+
+  // 3. remove the old copy
+  for (final p in pairs) {
+    for (final n in _yearCollections) {
+      await _wipeCollection(p[0].collection(n));
+    }
+  }
+
+  // 4. the exam heading ("FOR ACADEMIC YEAR ...") follows the new name
+  try {
+    final h = await ExamService().getHeading();
+    if (h.academicYear.trim() == f) {
+      await ExamService().saveHeading(ExamHeading.fromMap({
+        ...h.toMap(),
+        'academicYear': t,
+      }));
+    }
+  } catch (_) {}
+
+  // 5. this device
+  _clearScopeCaches();
+  if (isBase) baseYear.value = t;
+  knownYears.value = [
+    for (final e in knownYears.value) e == f ? t : e,
+  ]..sort((a, b) => b.compareTo(a));
+  if (systemYear.value == f) systemYear.value = t;
+  if (_globalActiveYear == f) _globalActiveYear = t;
+  if (activeYear.value == f) activeYear.value = t;
+}
+
+/// Administrator: delete an academic year and EVERYTHING in it (students,
+/// classes, exams, results, attendance ...) for the main school and every
+/// branch. The original (base) year cannot be deleted.
+Future<void> deleteYear(String year) async {
+  if (!isSystemAdmin) throw Exception('Only the administrator can do this');
+  final y = year.trim();
+  if (y.isEmpty) return;
+  if (y == baseYear.value) {
+    throw Exception('The original records cannot be deleted. '
+        'You can rename this year instead.');
+  }
+  final db = FirebaseFirestore.instance;
+  final branches = await db.collection('branches').get();
+
+  // 1. nobody may be left working in this year
+  final yearsRef = db.collection('settings').doc('years');
+  final m = (await yearsRef.get()).data() ?? {};
+  if ('${m['active'] ?? ''}'.trim() == y) {
+    await yearsRef.set({'active': ''}, SetOptions(merge: true));
+    _globalActiveYear = '';
+  }
+  for (final b in branches.docs) {
+    final ref = b.reference.collection('settings').doc('year');
+    final d = await ref.get();
+    if ('${d.data()?['active'] ?? ''}'.trim() == y) {
+      await ref.set({'active': ''}, SetOptions(merge: true));
+    }
+  }
+  if (systemYear.value == y) systemYear.value = '';
+  if (activeYear.value == y) {
+    _personalYear = false;
+    _openYear('');
+  }
+
+  // 2. delete the data of the year
+  final holders = <DocumentReference<Map<String, dynamic>>>[
+    db.collection('years').doc(y),
+    for (final b in branches.docs) b.reference.collection('years').doc(y),
+  ];
+  for (final h in holders) {
+    for (final n in _yearCollections) {
+      await _wipeCollection(h.collection(n));
+    }
+  }
+
+  // 3. take it out of the list
+  await yearsRef.set({
+    'list': FieldValue.arrayRemove([y]),
+  }, SetOptions(merge: true));
+  knownYears.value = [
+    for (final e in knownYears.value)
+      if (e != y) e,
+  ];
+}
+
+/// Shows a small "working..." dialog while [job] runs.
+/// Returns null when it worked, otherwise the error text.
+Future<String?> _runYearTask(
+    BuildContext context, String message, Future<void> Function() job) async {
+  showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => PopScope(
+      canPop: false,
+      child: AlertDialog(
+        content: Row(children: [
+          const SizedBox(
+              width: 24,
+              height: 24,
+              child: CircularProgressIndicator(strokeWidth: 3)),
+          const SizedBox(width: 16),
+          Expanded(child: Text(message)),
+        ]),
+      ),
+    ),
+  );
+  String? error;
+  try {
+    await job();
+  } catch (e) {
+    error = '$e'.replaceFirst('Exception: ', '');
+  }
+  if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
+  return error;
+}
+
+/// Asks for the new name of a year. Returns null when cancelled.
+Future<String?> _askRenameYear(BuildContext context, String year) async {
+  final ctl = TextEditingController(text: year);
+  String? err;
+  final r = await showDialog<String>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: const Text('Edit academic year'),
+        content: SizedBox(
+          width: 340,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const Text(
+                'Everything in this year (students, classes, exams, results, '
+                    'attendance ...) keeps its data and moves to the new name.',
+                style: TextStyle(fontSize: 13, color: Colors.black54)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctl,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: 'Year name (e.g. 2027-2028)',
+                errorText: err,
+                isDense: true,
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ]),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              final v = ctl.text.trim();
+              if (!validYearName(v)) {
+                setD(() => err = 'Use the form 2027-2028');
+                return;
+              }
+              if (v != year && knownYears.value.contains(v)) {
+                setD(() => err = '$v already exists');
+                return;
+              }
+              Navigator.pop(ctx, v);
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    ),
+  );
+  ctl.dispose();
+  return (r == null || r == year) ? null : r;
+}
+
+/// Asks the administrator to confirm deleting a year by typing its name.
+Future<bool> _confirmDeleteYear(BuildContext context, String year) async {
+  final ctl = TextEditingController();
+  final r = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: Text('Delete $year?'),
+        content: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                  'This permanently deletes ALL students, classes, exams, '
+                      'results, attendance, discipline and finance records of '
+                      '$year, for every school. It cannot be undone.',
+                  style: TextStyle(
+                      fontSize: 13, color: Theme.of(ctx).colorScheme.error)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctl,
+                autofocus: true,
+                onChanged: (_) => setD(() {}),
+                decoration: InputDecoration(
+                  labelText: 'Type $year to confirm',
+                  isDense: true,
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error),
+            onPressed:
+            ctl.text.trim() == year ? () => Navigator.pop(ctx, true) : null,
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    ),
+  );
+  ctl.dispose();
+  return r == true;
+}
+
 Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
   await loadYears();
   if (!context.mounted) return;
   final ctl = TextEditingController();
   String? err;
+  String? opErr;
   await showDialog<void>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -696,7 +1036,7 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
               Flexible(
                 child: SingleChildScrollView(
                   child: Column(children: [
-                    for (final y in knownYears.value)
+                    for (final y in knownYears.value.toList())
                       ListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
@@ -718,6 +1058,49 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
                                   : systemYear.value))
                             'School year',
                         ].join(' · ')),
+                        trailing: (admin && isSystemAdmin)
+                            ? Row(mainAxisSize: MainAxisSize.min, children: [
+                          IconButton(
+                            tooltip: 'Edit year',
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.edit_outlined,
+                                size: 20),
+                            onPressed: () async {
+                              final nv = await _askRenameYear(ctx, y);
+                              if (nv == null || !ctx.mounted) return;
+                              final e = await _runYearTask(
+                                  ctx,
+                                  'Renaming $y to $nv ...',
+                                      () => renameYear(y, nv));
+                              if (!ctx.mounted) return;
+                              if (e != null) {
+                                setD(() => opErr = e);
+                              } else {
+                                setD(() => opErr = null);
+                              }
+                            },
+                          ),
+                          if (y != baseYear.value)
+                            IconButton(
+                              tooltip: 'Delete year',
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(Icons.delete_outline,
+                                  size: 20,
+                                  color: Theme.of(ctx).colorScheme.error),
+                              onPressed: () async {
+                                final ok =
+                                await _confirmDeleteYear(ctx, y);
+                                if (!ok || !ctx.mounted) return;
+                                final e = await _runYearTask(
+                                    ctx,
+                                    'Deleting $y ...',
+                                        () => deleteYear(y));
+                                if (!ctx.mounted) return;
+                                setD(() => opErr = e);
+                              },
+                            ),
+                        ])
+                            : null,
                         onTap: () {
                           Navigator.pop(ctx);
                           if (admin) {
@@ -730,6 +1113,14 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
                   ]),
                 ),
               ),
+              if (opErr != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(opErr!,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: Theme.of(ctx).colorScheme.error)),
+                ),
               if (admin) ...[
                 const Divider(),
                 TextField(
@@ -8441,6 +8832,19 @@ class _UploadAllButtonState extends State<_UploadAllButton> {
 }
 
 
+/// Same person = same words, in any order, ignoring case and punctuation
+/// ("Ahmed Mohamed" = "mohamed  ahmed").
+String _personKey(String n) {
+  final w = n
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+      .split(RegExp(r'\s+'))
+      .where((x) => x.isNotEmpty)
+      .toList()
+    ..sort();
+  return w.join(' ');
+}
+
 /// The sections of the school are kept FOR EACH EXAM (Monthly1, Mid-term,
 /// Monthly2, Final...). The sections you see (Sections tab, attendance,
 /// results...) are the ones of the active exam. When another exam is made
@@ -8518,6 +8922,54 @@ class ExamLayoutService {
     }
   }
 
+  /// READ ONLY. The students that are in two (or more) DIFFERENT sections of
+  /// one class (1A-A and 1A-B) in the sections on screen, which are the
+  /// sections of the active exam: the section of every student is the one of
+  /// that exam (the other exams keep their own layout, saved separately).
+  /// Nothing is changed or removed.
+  static Future<List<({String cls, String name, List<String> sections})>>
+  sectionDuplicates() async {
+    final secs = await _step('reading collection "sections"',
+            () => _db.yearCol('sections').get());
+    final stu = await _step('reading collection "students"',
+            () => _db.yearCol('students').get());
+    final info = {for (final d in secs.docs) d.id: SectionInfo.fromDoc(d)};
+    // class + person -> (shown name, the sections that have this person)
+    final groups = <String, ({String cls, String name, Set<String> ids})>{};
+    for (final x in stu.docs) {
+      final c = info['${x.data()['sectionId'] ?? ''}'];
+      if (c == null || !c.isSub) continue; // only divided sections
+      final raw = '${x.data()['name'] ?? ''}'.trim();
+      final k = _personKey(raw);
+      if (k.isEmpty) continue;
+      final key = '${c.form}|${c.classKey}|$k';
+      final g = groups.putIfAbsent(
+          key,
+              () => (
+          cls: SectionInfo.code(c.form, c.classKey),
+          name: raw,
+          ids: <String>{}
+          ));
+      g.ids.add(c.id);
+    }
+    final out = <({String cls, String name, List<String> sections})>[
+      for (final g in groups.values)
+        if (g.ids.length > 1) // different sections only
+          (
+          cls: g.cls,
+          name: g.name,
+          sections: ([for (final id in g.ids) info[id]!.fullName]..sort())
+          )
+    ];
+    out.sort((a, b) {
+      final c = a.cls.compareTo(b.cls);
+      return c != 0
+          ? c
+          : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return out;
+  }
+
   /// Finds students that sit TWICE in the same whole class (same form +
   /// class + name). Returns the records that are the extra copies (the copy
   /// with a login / a real student number is the one that is kept). With
@@ -8543,10 +8995,15 @@ class ExamLayoutService {
     final groups = <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{};
     for (final x in stu.docs) {
       final c = info['${x.data()['sectionId'] ?? ''}'];
-      if (c == null || c.isSub) continue;
+      if (c == null) continue;
       final nm = norm('${x.data()['name'] ?? ''}');
       if (nm.isEmpty) continue;
-      groups.putIfAbsent('${c.form}|${c.classKey}|$nm', () => []).add(x);
+      // the whole class, and (separately) the divided sections of a class:
+      // a person may be in ONE section only (not 1A-A and 1A-B)
+      groups
+          .putIfAbsent('${c.isSub ? 'S' : 'W'}|${c.form}|${c.classKey}|$nm',
+              () => [])
+          .add(x);
     }
     int score(QueryDocumentSnapshot<Map<String, dynamic>> x) {
       final m = x.data();
@@ -11225,6 +11682,74 @@ Future<void> logStudentEvents(List<Map<String, dynamic>> events) async {
   } catch (_) {}
 }
 
+/// Puts a deleted student back from the copy kept when it was deleted. The
+/// class is created again too when it was deleted as well.
+Future<String> restoreDeletedStudent(String studentId) async {
+  final db = FirebaseFirestore.instance;
+  final ref = db.yearCol('deletedStudents').doc(studentId);
+  final d = await ref.get();
+  if (!d.exists) throw Exception('No backup of this student was saved.');
+  final m = Map<String, dynamic>.from(d.data()!);
+  for (final k in ['deletedReason', 'deletedAt', 'deletedBy']) {
+    m.remove(k);
+  }
+  final name = '${m['name'] ?? ''}';
+  final sid = '${m['sectionId'] ?? ''}';
+  final secRef = db.yearCol('sections').doc(sid);
+  var secDoc = await secRef.get();
+  if (!secDoc.exists) {
+    final bk = await db.yearCol('deletedSections').doc(sid).get();
+    if (!bk.exists) {
+      throw Exception('The class of $name was deleted and no copy of it was '
+          'kept. Create the class again in Sections, then move the student.');
+    }
+    final sm = Map<String, dynamic>.from(bk.data()!);
+    sm.remove('deletedAt');
+    sm.remove('deletedBy');
+    await secRef.set(sm);
+    secDoc = await secRef.get();
+    try {
+      await bk.reference.delete();
+    } catch (_) {}
+  }
+  // the same person must not be in the class twice
+  final key = _personKey(name);
+  final cls = SectionInfo.fromDoc(secDoc);
+  final secs = await db.yearCol('sections').get();
+  final sibs = [
+    for (final x in secs.docs)
+      if (SectionInfo.fromDoc(x).form == cls.form &&
+          SectionInfo.fromDoc(x).classKey == cls.classKey)
+        x.id
+  ];
+  for (var i = 0; i < sibs.length; i += 30) {
+    final q = await db
+        .yearCol('students')
+        .where('sectionId', whereIn: sibs.skip(i).take(30).toList())
+        .get();
+    for (final x in q.docs) {
+      if (x.id != studentId &&
+          key.isNotEmpty &&
+          _personKey('${x.data()['name'] ?? ''}') == key) {
+        throw Exception('$name is already in this class, so the deleted '
+            'copy was not restored.');
+      }
+    }
+  }
+  await db.yearCol('students').doc(studentId).set(m);
+  await ref.delete();
+  final label = (await _sectionLabels())[sid] ?? '';
+  await logStudentEvents([
+    {
+      'type': 'added',
+      'studentId': studentId,
+      'studentName': name,
+      'to': label.isEmpty ? 'Restored' : '$label (restored)',
+    }
+  ]);
+  return name;
+}
+
 /// section id -> readable class label (3C, 3C - Section B ...).
 Future<Map<String, String>> _sectionLabels() async {
   try {
@@ -11380,11 +11905,106 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
     ('added', 'New students', Icons.person_add_alt_1),
     ('moved', 'Transferred', Icons.swap_horiz),
     ('deleted', 'Deleted', Icons.person_remove_alt_1),
+    ('teachers', 'Deleted teachers', Icons.badge_outlined),
   ];
 
-  Widget _studentRow(Map<String, dynamic> m) {
+  // ids of the deleted students that have a copy (they can be restored)
+  late final Stream<Set<String>> _backupIds = FirebaseFirestore.instance
+      .yearCol('deletedStudents')
+      .snapshots()
+      .map((q) => {for (final d in q.docs) d.id})
+      .asBroadcastStream();
+  final Set<String> _restoring = {};
+
+  Future<void> _restore(String key, String what,
+      Future<String> Function() run) async {
+    if (_restoring.contains(key)) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _restoring.add(key));
+    try {
+      final name = await run();
+      messenger.showSnackBar(SnackBar(content: Text('$name restored')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+          content: Text('Could not restore $what: '
+              '${'$e'.replaceFirst('Exception: ', '')}')));
+    } finally {
+      if (mounted) setState(() => _restoring.remove(key));
+    }
+  }
+
+  Widget _restoreButton(String key, String what, Future<String> Function() run) =>
+      TextButton.icon(
+        style: TextButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 8)),
+        onPressed: _restoring.contains(key) ? null : () => _restore(key, what, run),
+        icon: _restoring.contains(key)
+            ? const SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(strokeWidth: 2))
+            : const Icon(Icons.restore, size: 18),
+        label: const Text('Restore'),
+      );
+
+  Widget _deletedTeachers() {
+    final tf = DateFormat('d MMM yyyy, HH:mm');
+    return StreamBuilder<List<Map<String, dynamic>>>(
+      stream: TeacherService().watchDeleted(),
+      builder: (context, snap) {
+        if (snap.hasError) {
+          return Text('Could not load the deleted teachers.\n${snap.error}',
+              style: const TextStyle(color: Colors.red));
+        }
+        if (!snap.hasData) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 24),
+            child: Center(child: CircularProgressIndicator()),
+          );
+        }
+        final rows = snap.data!;
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const SizedBox(height: 12),
+          Text('Deleted teachers and staff (${rows.length})',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+          if (rows.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Text('No teacher or staff member was deleted.', style: _hint),
+            ),
+          for (final m in rows)
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: CircleAvatar(
+                radius: 18,
+                backgroundColor: Colors.red.withOpacity(0.12),
+                child: Icon(Icons.badge_outlined,
+                    size: 18, color: Colors.red.shade700),
+              ),
+              title: Text('${m['name'] ?? ''}',
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: Text([
+                if ('${m['role'] ?? ''}'.isNotEmpty) '${m['role']}',
+                if (_time(m['deletedAt']) != null)
+                  'Deleted ${tf.format(_time(m['deletedAt'])!)}',
+              ].join(' · ')),
+              trailing: _restoreButton('t${m['id']}', 'this person', () async {
+                await TeacherService().restore('${m['id']}');
+                return '${m['name'] ?? 'Teacher'}';
+              }),
+            ),
+        ]);
+      },
+    );
+  }
+
+  Widget _studentRow(Map<String, dynamic> m, [Set<String> backups = const {}]) {
     final tf = DateFormat('d MMM yyyy, HH:mm');
     final type = '${m['type'] ?? ''}';
+    final sid = '${m['studentId'] ?? ''}';
+    final canRestore = type == 'deleted' && sid.isNotEmpty && backups.contains(sid);
     final from = '${m['from'] ?? ''}';
     final to = '${m['to'] ?? ''}';
     final by = '${m['byName'] ?? ''}';
@@ -11410,9 +12030,15 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
       title: Text('${m['studentName'] ?? ''}',
           style: const TextStyle(fontWeight: FontWeight.w600)),
       subtitle: Text('$what${by.isEmpty ? '' : ' - by $by'}'),
-      trailing: Text(
-          _time(m['time']) == null ? '...' : tf.format(_time(m['time'])!),
-          style: _hint),
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+        Text(_time(m['time']) == null ? '...' : tf.format(_time(m['time'])!),
+            style: _hint),
+        if (canRestore) ...[
+          const SizedBox(width: 6),
+          _restoreButton('s$sid', 'this student',
+                  () => restoreDeletedStudent(sid)),
+        ],
+      ]),
     );
   }
 
@@ -11453,27 +12079,33 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
             : type == 'moved'
             ? 'No students were transferred on this date.'
             : 'No students were deleted on this date.';
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const SizedBox(height: 12),
-            Text('$label (${rows.length})',
-                style:
-                const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              onPressed: _pickRange,
-              icon: const Icon(Icons.calendar_today, size: 18),
-              label: Text(_rangeLabel()),
-            ),
-            if (rows.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(empty, style: _hint),
-              )
-            else
-              for (final m in rows) _studentRow(m),
-          ],
+        return StreamBuilder<Set<String>>(
+          stream: type == 'deleted' ? _backupIds : null,
+          builder: (context, bs) {
+            final backups = bs.data ?? const <String>{};
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 12),
+                Text('$label (${rows.length})',
+                    style:
+                    const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _pickRange,
+                  icon: const Icon(Icons.calendar_today, size: 18),
+                  label: Text(_rangeLabel()),
+                ),
+                if (rows.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(empty, style: _hint),
+                  )
+                else
+                  for (final m in rows) _studentRow(m, backups),
+              ],
+            );
+          },
         );
       },
     );
@@ -11580,7 +12212,7 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
             const SizedBox(height: 4),
             Text(
                 widget.students
-                    ? 'New, transferred and deleted students'
+                    ? 'New, transferred and deleted students and teachers'
                     : 'Who logged in or out, and who is online',
                 style: _hint),
             const SizedBox(height: 10),
@@ -11596,6 +12228,8 @@ class _ActivityLogCardState extends State<_ActivityLogCard> {
             ]),
             if (_filter == 'in' || _filter == 'out')
               _loginLog()
+            else if (_filter == 'teachers')
+              _deletedTeachers()
             else
               _studentLog(_filter),
           ],
@@ -20142,6 +20776,25 @@ class SchoolService {
         }
       }
     }
+    // a person must be in ONE section only: a class that has the same student
+    // twice cannot be divided (the copies could land in different sections)
+    for (final c in chosen) {
+      final qs = await _students.where('sectionId', isEqualTo: c.id).get();
+      final seen = <String>{};
+      final twice = <String>{};
+      for (final d in qs.docs) {
+        final nm = '${d.data()['name'] ?? ''}'.trim();
+        final k = _personKey(nm);
+        if (k.isEmpty) continue;
+        if (!seen.add(k)) twice.add(nm);
+      }
+      if (twice.isNotEmpty) {
+        throw Exception('${SectionInfo.code(c.form, c.name)} has the same '
+            'student more than once (${twice.take(5).join(', ')}'
+            '${twice.length > 5 ? ', ...' : ''}). Remove the duplicates '
+            'first (the Duplicates button shows them), then divide.');
+      }
+    }
 
     var total = 0;
     for (final c in chosen) {
@@ -20910,6 +21563,8 @@ class SchoolService {
       secLabel[d.id] = SectionInfo.code(
           '${m['form'] ?? ''}', '${m['name'] ?? ''}');
     }
+    // 'form|A|person' -> the section (1A-B) that already has this student
+    final classPeople = <String, String>{};
     // student name (lower case) -> every class that already has this name
     final nameClasses = <String, Set<String>>{};
     for (final d in stuSnap.docs) {
@@ -20920,6 +21575,10 @@ class SchoolService {
       (id: d.id, hasPhone: '${m['phone'] ?? ''}'.isNotEmpty);
       final meta = secMeta['${m['sectionId']}'];
       if (meta != null && meta.name.contains('-')) {
+        classPeople.putIfAbsent(
+            '${meta.form}|${meta.name.split('-').first.toUpperCase()}|'
+                '${_personKey('${m['name'] ?? ''}')}',
+                () => secLabel['${m['sectionId']}'] ?? '');
         classStudents.putIfAbsent(
             '${meta.form}|${meta.name.split('-').first.toUpperCase()}|$nm',
                 () => (id: d.id, hasPhone: '${m['phone'] ?? ''}'.isNotEmpty));
@@ -21257,6 +21916,24 @@ class SchoolService {
           continue;
         }
       }
+      // A person is in ONE section of a class only (1A-A or 1A-B, not both)
+      if (name.isNotEmpty && section.contains('-')) {
+        final pk = '$form|${section.split('-').first.toUpperCase()}|'
+            '${_personKey(name)}';
+        final here = SectionInfo.code(form, section);
+        final owner = classPeople[pk];
+        if (owner != null && owner != here) {
+          skipped++;
+          dups.add(ImportDuplicate(
+            name: name,
+            className: here,
+            allClasses: [owner],
+            skipped: true,
+          ));
+          continue;
+        }
+        classPeople[pk] = here;
+      }
       String? id = secIds[key];
       if (id == null) {
         final ref = _sections.doc();
@@ -21390,6 +22067,28 @@ class SchoolService {
     final st = await _students.where('sectionId', isEqualTo: id).get();
     final at = await _attendance.where('sectionId', isEqualTo: id).get();
     final label = (await _sectionLabels())[id] ?? '';
+    // copies of the class and of its students are kept first, so they can be
+    // restored (the attendance records of the class are not kept)
+    final secDoc = await _sections.doc(id).get();
+    if (secDoc.exists) {
+      await _db.yearCol('deletedSections').doc(id).set({
+        ...secDoc.data()!,
+        'deletedAt': FieldValue.serverTimestamp(),
+        'deletedBy': _uid,
+      });
+    }
+    for (var i = 0; i < st.docs.length; i += 400) {
+      final bk = _db.batch();
+      for (final d in st.docs.skip(i).take(400)) {
+        bk.set(_db.yearCol('deletedStudents').doc(d.id), {
+          ...d.data(),
+          'deletedReason': 'deleted',
+          'deletedAt': FieldValue.serverTimestamp(),
+          'deletedBy': _uid,
+        });
+      }
+      await bk.commit();
+    }
     final batch = _db.batch();
     for (final d in [...st.docs, ...at.docs]) {
       batch.delete(d.reference);
@@ -21482,7 +22181,64 @@ class SchoolService {
     return no;
   }
 
+  /// A person may be in ONE section of a class only (in the sections of the
+  /// exam on screen): throws when one of [names] is already in another
+  /// section (1A-B) of the class of [sectionId], or twice in [names].
+  /// Only divided sections are checked.
+  Future<void> _checkNames(String sectionId, Iterable<String> names,
+      {String? exceptId}) async {
+    final secs = (await _sections.get()).docs.map(SectionInfo.fromDoc).toList();
+    SectionInfo? target;
+    for (final x in secs) {
+      if (x.id == sectionId) target = x;
+    }
+    if (target == null || !target.isSub) return;
+    final t = target;
+    final sibs = {
+      for (final x in secs)
+        if (x.isSub && x.form == t.form && x.classKey == t.classKey) x.id: x
+    };
+    final ids = sibs.keys.toList();
+    final taken = <String, String>{}; // person -> the section that has them
+    for (var i = 0; i < ids.length; i += 30) {
+      final q = await _students
+          .where('sectionId', whereIn: ids.skip(i).take(30).toList())
+          .get();
+      for (final d in q.docs) {
+        if (d.id == exceptId) continue;
+        final k = _personKey('${d.data()['name'] ?? ''}');
+        if (k.isEmpty) continue;
+        taken.putIfAbsent(
+            k, () => sibs['${d.data()['sectionId'] ?? ''}']?.fullName ?? '');
+      }
+    }
+    final exam = appSettings.value.currentExam;
+    for (final n in names) {
+      final k = _personKey(n);
+      if (k.isEmpty) continue;
+      final where = taken[k];
+      if (where != null) {
+        throw Exception('"${n.trim()}" is already in $where'
+            '${exam.isEmpty ? '' : ' ($exam)'}. A student can be in only '
+            'one section of a class.');
+      }
+      taken[k] = t.fullName;
+    }
+  }
+
+  /// Renaming must not make the student a duplicate of another one.
+  Future<void> _checkRename(String id, String name) async {
+    Map<String, dynamic>? m;
+    try {
+      m = (await _students.doc(id).get()).data();
+    } catch (_) {}
+    if (m == null) return;
+    if (_personKey('${m['name'] ?? ''}') == _personKey(name)) return;
+    await _checkNames('${m['sectionId'] ?? ''}', [name], exceptId: id);
+  }
+
   Future<void> addStudents(String sectionId, List<String> names) async {
+    await _checkNames(sectionId, names);
     final nos = await freshStudentNos(names.length);
     var k = 0;
     final batch = _db.batch();
@@ -21506,6 +22262,7 @@ class SchoolService {
   /// Adds students that may have a phone number. Returns the new ids.
   Future<List<String>> addStudentsWithPhones(
   String sectionId, List<({String name, String phone})> list) async {
+  await _checkNames(sectionId, [for (final e in list) e.name]);
   final batch = _db.batch();
   final ids = <String>[];
   final nos = await freshStudentNos(list.length);
@@ -21551,6 +22308,7 @@ Future<String> addStudentFull({
   String emisId = '',
   String certificate = '',
 }) async {
+  await _checkNames(sectionId, [name]);
   final phones = phonesIn(phoneText);
   final custom = studentNo.trim();
   final no = custom.isNotEmpty
@@ -21589,6 +22347,16 @@ Future<void> deleteStudent(String id) async {
   try {
     m = (await _students.doc(id).get()).data();
   } catch (_) {}
+  // a copy is kept first, so the student can be restored
+  // (Settings > Activity log > Students activity > Deleted > Restore)
+  if (m != null) {
+    await _db.yearCol('deletedStudents').doc(id).set({
+      ...m,
+      'deletedReason': 'deleted',
+      'deletedAt': FieldValue.serverTimestamp(),
+      'deletedBy': _uid,
+    });
+  }
   await _students.doc(id).delete();
   if (m == null) return;
   await logStudentEvents([
@@ -21602,15 +22370,18 @@ Future<void> deleteStudent(String id) async {
 }
 
 /// Edit: changes the name of a student.
-Future<void> renameStudent(String id, String name) =>
-    _students.doc(id).update({
-      'name': name.trim(),
-      'updatedBy': _uid,
-      'updatedAt': FieldValue.serverTimestamp(),
-    });
+Future<void> renameStudent(String id, String name) async {
+  await _checkRename(id, name);
+  await _students.doc(id).update({
+    'name': name.trim(),
+    'updatedBy': _uid,
+    'updatedAt': FieldValue.serverTimestamp(),
+  });
+}
 
 /// Edit: name + phone numbers. The first number is the username/password.
-Future<void> updateStudent(String id, String name, String phoneText) {
+Future<void> updateStudent(String id, String name, String phoneText) async {
+  await _checkRename(id, name);
   final phones = phonesIn(phoneText);
   return _students.doc(id).update({
     'name': name.trim(),
@@ -21628,6 +22399,9 @@ Future<void> moveStudent(String id, String newSectionId) async {
   try {
     m = (await _students.doc(id).get()).data();
   } catch (_) {}
+  if (m != null && '${m['sectionId'] ?? ''}' != newSectionId) {
+    await _checkNames(newSectionId, ['${m['name'] ?? ''}'], exceptId: id);
+  }
   await _students.doc(id).update({
     'sectionId': newSectionId,
     'updatedBy': _uid,
@@ -23097,14 +23871,16 @@ State<_SectionsTools> createState() => _SectionsToolsState();
 class _SectionsToolsState extends State<_SectionsTools> {
 bool _busy = false;
 
-/// Removes students that appear twice in the same class (the extra copy
-/// is first saved in the "deletedStudents" backup collection).
-Future<void> _fixDuplicates() async {
+/// Shows the students that are in two different sections of one class (for
+/// example 1A-A and 1A-B) in the exam on screen. Only shows: nothing is
+/// changed, and the other exams are not looked at.
+Future<void> _showDuplicates() async {
 final messenger = ScaffoldMessenger.of(context);
+final exam = appSettings.value.currentExam;
 setState(() => _busy = true);
-int n;
+final List<({String cls, String name, List<String> sections})> list;
 try {
-n = await ExamLayoutService.removeDuplicateStudents(remove: false);
+list = await ExamLayoutService.sectionDuplicates();
 } catch (e) {
 if (mounted) setState(() => _busy = false);
 messenger.showSnackBar(SnackBar(
@@ -23112,42 +23888,57 @@ content: Text('${'$e'.replaceFirst('Exception: ', '')}')));
 return;
 }
 if (mounted) setState(() => _busy = false);
-if (n == 0) {
-messenger.showSnackBar(
-const SnackBar(content: Text('No duplicate students found.')));
+if (!mounted) return;
+if (list.isEmpty) {
+messenger.showSnackBar(SnackBar(
+content: Text('No student of "$exam" is in two sections of a class.')));
 return;
 }
-if (!mounted) return;
-final ok = await showDialog<bool>(
+final byClass = <String, List<({String cls, String name, List<String> sections})>>{};
+for (final d in list) {
+(byClass[d.cls] ??= []).add(d);
+}
+await showDialog<void>(
 context: context,
 builder: (ctx) => AlertDialog(
-title: const Text('Remove duplicate students?'),
-content: Text('$n students appear twice in the same class. One copy '
-'of each is kept (the one with a login or a student number) and '
-'the extra copy is removed. The removed copies are saved in the '
-'backup collection "deletedStudents".'),
+title: Text('Duplicate students in $exam'),
+content: SizedBox(
+width: 440,
+height: 420,
+child: ListView(children: [
+Padding(
+padding: const EdgeInsets.only(bottom: 8),
+child: Text(
+'${list.length} students are in more than one section of the '
+'same class in "$exam". The other exams are not included. '
+'Nothing was changed.',
+style: const TextStyle(fontSize: 12.5, color: Colors.black54)),
+),
+for (final e in byClass.entries) ...[
+Padding(
+padding: const EdgeInsets.only(top: 8, bottom: 2),
+child: Text('Class ${e.key} · ${e.value.length}',
+style: const TextStyle(
+fontWeight: FontWeight.w800, fontSize: 13.5)),
+),
+for (final d in e.value)
+ListTile(
+dense: true,
+contentPadding: EdgeInsets.zero,
+leading: const Icon(Icons.content_copy,
+size: 18, color: Color(0xFFEF6C00)),
+title: Text(d.name),
+subtitle: Text('In: ${d.sections.join('  ·  ')}'),
+),
+],
+]),
+),
 actions: [
 TextButton(
-onPressed: () => Navigator.pop(ctx, false),
-child: const Text('Cancel')),
-FilledButton(
-onPressed: () => Navigator.pop(ctx, true),
-child: Text('Remove $n')),
+onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
 ],
 ),
 );
-if (ok != true || !mounted) return;
-setState(() => _busy = true);
-try {
-final r = await ExamLayoutService.removeDuplicateStudents(remove: true);
-messenger.showSnackBar(
-SnackBar(content: Text('Removed $r duplicate students')));
-} catch (e) {
-messenger.showSnackBar(SnackBar(
-content: Text('Failed: ${'$e'.replaceFirst('Exception: ', '')}')));
-} finally {
-if (mounted) setState(() => _busy = false);
-}
 }
 
 Future<void> _download() async {
@@ -23401,6 +24192,13 @@ tooltip: 'Print sections',
 icon: Icons.print,
 color: const Color(0xFF546E7A),
 onTap: _printAll,
+),
+_BarAction(
+label: 'Duplicates',
+tooltip: 'Show students that are in two sections of a class (this exam)',
+icon: Icons.content_copy,
+color: const Color(0xFFEF6C00),
+onTap: _showDuplicates,
 ),
 _BarAction(
 label: 'Delete all',
@@ -27788,6 +28586,8 @@ final t = teacherScope.value;
 final st = appSettings.value;
 final out = <_ExamView>[];
 for (final e in data.keys) {
+// only the current / active exam
+if (st.currentExam.isNotEmpty && e != st.currentExam) continue;
 final open = st.isExamOpen(e);
 if (t.restricted && !open) continue;
 final entry = _cheatOf(e);
@@ -27822,10 +28622,44 @@ return out;
 
 String _f1(double v) => _fmtMark(double.parse(v.toStringAsFixed(1)));
 
+/// Tells which exam the Results / Exam attendance tabs are showing.
+Widget _examBadge() => Padding(
+padding: const EdgeInsets.only(bottom: 10),
+child: Align(
+alignment: Alignment.centerLeft,
+child: Container(
+padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+decoration: BoxDecoration(
+color: const Color(0xFFE3F2FD),
+borderRadius: BorderRadius.circular(20),
+),
+child: Row(mainAxisSize: MainAxisSize.min, children: [
+const Icon(Icons.assignment_outlined,
+size: 15, color: Color(0xFF1565C0)),
+const SizedBox(width: 6),
+Text('Exam: ${appSettings.value.currentExam}',
+style: const TextStyle(
+fontSize: 12.5,
+fontWeight: FontWeight.w700,
+color: Color(0xFF1565C0))),
+]),
+),
+),
+);
+
 /// Every register (any section, any date) that has a mark for this
 /// student. Queries one field path, so no extra Firestore index is needed.
-Future<List<_AttEntry>> _loadAttendance() =>
-_loadAttendanceOf(widget.student.id);
+Future<List<_AttEntry>> _loadAttendance() async {
+final all = await _loadAttendanceOf(widget.student.id);
+final cur = appSettings.value.currentExam;
+// only the registers of the current / active exam
+return cur.isEmpty
+? all
+    : [
+for (final e in all)
+if (e.belongsToExam(cur)) e
+];
+}
 
 DateTime? _parse(String k) {
 try {
@@ -29191,7 +30025,8 @@ child: _smallBtn(Icons.add, 'Add exam result',
 ),
 );
 if (views.isEmpty) {
-final empty = _msg('No results yet for this student.',
+final empty = _msg(
+'No results yet for this student in ${appSettings.value.currentExam}.',
 Icons.emoji_events_outlined);
 if (!_admin) return empty;
 return ListView(
@@ -29208,6 +30043,7 @@ child: ListView(
 physics: const AlwaysScrollableScrollPhysics(),
 padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
+_examBadge(),
 if (_admin) addBtn,
 _overallCard(views),
 for (var i = 0; i < views.length; i++)
@@ -29233,6 +30069,7 @@ return const Center(child: CircularProgressIndicator());
 return ListView(
 padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
+_examBadge(),
 if (_admin)
 Padding(
 padding: const EdgeInsets.only(bottom: 12),
@@ -29792,9 +30629,11 @@ onSelected: (_) => setState(() => _filter = f),
 ),
 ];
 if (shown.isEmpty) {
-children.add(const Padding(
-padding: EdgeInsets.all(24),
-child: Center(child: Text('No attendance records.')),
+children.add(Padding(
+padding: const EdgeInsets.all(24),
+child: Center(
+child: Text(
+'No attendance records in ${appSettings.value.currentExam}.')),
 ));
 }
 // Short list: ONE row per day (the subjects of that day are joined).
@@ -47532,7 +48371,64 @@ await _ensureUser(ref.id, t);
 return ref.id;
 }
 
+CollectionReference<Map<String, dynamic>> get _deletedCol {
+final b = activeBranch.value;
+final db = FirebaseFirestore.instance;
+return b.isEmpty
+? db.collection('deletedTeachers')
+    : db.collection('branches').doc(b).collection('deletedTeachers');
+}
+
+/// The teachers / staff that were deleted (a copy was kept), newest first.
+Stream<List<Map<String, dynamic>>> watchDeleted() =>
+_deletedCol.snapshots().map((q) {
+final l = [
+for (final d in q.docs) {...d.data(), 'id': d.id}
+];
+l.sort((a, b) {
+final x = a['deletedAt'], y = b['deletedAt'];
+if (x is Timestamp && y is Timestamp) return y.compareTo(x);
+return 0;
+});
+return l;
+});
+
+/// Puts a deleted teacher / staff member back.
+Future<void> restore(String id) async {
+final ref = _deletedCol.doc(id);
+final d = await ref.get();
+if (!d.exists) throw Exception('No backup of this person was saved.');
+final m = Map<String, dynamic>.from(d.data()!);
+for (final k in ['deletedAt', 'deletedBy']) {
+m.remove(k);
+}
+if ((await _col.doc(id).get()).exists) {
+await ref.delete();
+return; // already back
+}
+await _col.doc(id).set(m);
+await ref.delete();
+try {
+final back = await _col.doc(id).get();
+await _ensureUser(id, TeacherInfo.fromDoc(back));
+} catch (_) {}
+}
+
 Future<void> delete(String id) async {
+// a copy is kept first, so the person can be restored
+// (Settings > Activity log > Students activity > Deleted teachers)
+try {
+final d = await _col.doc(id).get();
+if (d.exists) {
+await _deletedCol.doc(id).set({
+...?d.data(),
+'deletedAt': FieldValue.serverTimestamp(),
+'deletedBy': FirebaseAuth.instance.currentUser?.uid ?? '',
+});
+}
+} catch (e) {
+throw Exception('Could not keep a backup, so nothing was deleted ($e)');
+}
 await _col.doc(id).delete();
 // Remove the user entry too, but only while the person never signed in
 // (a real account is kept: it is managed in Settings > Users).
