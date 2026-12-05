@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example.macarif_secondary_school"
+    namespace = "com.example.macarif_schools"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -16,7 +16,7 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.example.macarif_secondary_school"
+        applicationId = "com.example.macarif_schools"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion

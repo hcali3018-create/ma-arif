@@ -6672,7 +6672,7 @@ class _UploadDialogState extends State<UploadDialog> {
         subject: r.subject,
         form: r.form,
         title: 'Imtixaanka ${r.subject} · ${r.form}',
-        body: 'Fadlan macalin, waxaa laguu magacaabay imtixaanka '
+        body: 'Fadlan macalin, waxaa lagaa sugayaa imtixaanka '
             '${r.subject} (${r.form}). Fadlan soo gudbi warqadda imtixaanka.',
       );
       return ok

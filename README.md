@@ -1,4 +1,4 @@
-# macarif_secondary_school
+# macarif_schools
 
 A new Flutter project.
 

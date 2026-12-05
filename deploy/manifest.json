@@ -1,6 +1,6 @@
 {
-    "name": "macarif_secondary_school",
-    "short_name": "macarif_secondary_school",
+    "name": "macarif_schools",
+    "short_name": "macarif_schools",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",
