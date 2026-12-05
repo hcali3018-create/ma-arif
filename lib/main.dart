@@ -1006,6 +1006,107 @@ Future<bool> _confirmDeleteYear(BuildContext context, String year) async {
   return r == true;
 }
 
+// ---- Carry the classes and students into another year --------------------
+
+/// A collection of the school that is open, for ANY year (yearCol only
+/// knows the year on screen).
+CollectionReference<Map<String, dynamic>> _colOfYear(String year, String name) {
+  final db = FirebaseFirestore.instance;
+  final b = activeBranch.value;
+  if (b.isNotEmpty) {
+    final yy = year.isNotEmpty
+        ? year
+        : (baseYear.value.isNotEmpty ? baseYear.value : 'default');
+    return db.collection('branches').doc(b).collection('years').doc(yy)
+        .collection(name);
+  }
+  if (year.isEmpty || year == baseYear.value) return db.collection(name);
+  return db.collection('years').doc(year).collection(name);
+}
+
+/// Copies the classes and the students of [from] into [to] (same ids, so
+/// accounts and fee settings stay linked). Nothing is copied when [to]
+/// already has classes. Returns the number of classes copied.
+Future<int> copyYearSetup(String from, String to) async {
+  if (!isSchoolAdmin) throw Exception('Only the administrator can do this');
+  if (from.isEmpty || to.isEmpty || from == to) return 0;
+  final target = await _colOfYear(to, 'sections').limit(1).get();
+  if (target.docs.isNotEmpty) {
+    throw Exception('$to already has classes.');
+  }
+  final n = (await _colOfYear(from, 'sections').get()).docs.length;
+  await _copyCollection(_colOfYear(from, 'sections'), _colOfYear(to, 'sections'));
+  await _copyCollection(_colOfYear(from, 'students'), _colOfYear(to, 'students'));
+  _clearScopeCaches();
+  return n;
+}
+
+/// Asks which year to copy the classes and students from, into the year on
+/// screen.
+Future<void> offerCopyYear(BuildContext context) async {
+  final to = shownYear;
+  final others = [for (final y in knownYears.value) if (y != to) y];
+  if (others.isEmpty) return;
+  final from = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text('Copy into $to'),
+      content: SizedBox(
+        width: 320,
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text(
+              'The classes and the students of the year you pick are copied '
+                  'here, so fees, attendance and exams can start. Nothing is '
+                  'changed in the other year.',
+              style: TextStyle(fontSize: 13, color: Colors.black54)),
+          const SizedBox(height: 8),
+          for (final y in others)
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.copy_all_outlined),
+              title: Text('From $y'),
+              onTap: () => Navigator.pop(ctx, y),
+            ),
+        ]),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+      ],
+    ),
+  );
+  if (from == null || !context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context);
+  final e = await _runYearTask(
+      context, 'Copying classes and students ...', () async {
+    await copyYearSetup(from, to);
+  });
+  messenger.showSnackBar(SnackBar(
+      content: Text(e ?? 'Classes and students copied from $from')));
+}
+
+/// Shown instead of the classes when the year on screen has none yet.
+Widget _emptyYearView(BuildContext context) {
+  return Center(
+    child: Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Text('There are no classes in ${shownYear.isEmpty ? 'this year' : shownYear} yet.',
+            textAlign: TextAlign.center),
+        if (isSchoolAdmin && knownYears.value.length > 1) ...[
+          const SizedBox(height: 12),
+          FilledButton.tonalIcon(
+            onPressed: () => offerCopyYear(context),
+            icon: const Icon(Icons.copy_all_outlined),
+            label: const Text('Copy classes and students from another year'),
+          ),
+        ],
+      ]),
+    ),
+  );
+}
+
 Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
   await loadYears();
   if (!context.mounted) return;
@@ -1127,6 +1228,9 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
                   controller: ctl,
                   decoration: InputDecoration(
                     labelText: 'Open a new year (e.g. 2027-2028)',
+                    helperText:
+                    'Classes and students of $shownYear are copied to it',
+                    helperMaxLines: 2,
                     errorText: err,
                     isDense: true,
                     border: const OutlineInputBorder(),
@@ -1148,7 +1252,13 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
                   setD(() => err = 'Use the form 2027-2028');
                   return;
                 }
+                final from = shownYear;
                 await addYear(y);
+                // the new year starts with the classes and students of the
+                // year being left, so finance, attendance ... work at once
+                try {
+                  await copyYearSetup(from, y);
+                } catch (_) {}
                 if (ctx.mounted) Navigator.pop(ctx);
                 await setSchoolYear(y);
               },
@@ -8843,6 +8953,18 @@ String _personKey(String n) {
       .toList()
     ..sort();
   return w.join(' ');
+}
+
+/// Every person once: the same student saved twice in a list (for example a
+/// copy that is also kept for the whole class) is printed / exported once.
+List<String> _onePerPerson(List<String> names) {
+  final seen = <String>{};
+  final out = <String>[];
+  for (final n in names) {
+    final k = _personKey(n);
+    if (k.isEmpty || seen.add(k)) out.add(n);
+  }
+  return out;
 }
 
 /// The sections of the school are kept FOR EACH EXAM (Monthly1, Mid-term,
@@ -20160,6 +20282,21 @@ class StudentInfo {
 
   /// Finance: this student pays no monthly fee.
   final bool feeFree;
+
+  /// Finance: a standing monthly discount (0 = none). It is a percentage of
+  /// the class fee when [feeDiscountPercent] is true, otherwise an amount.
+  final double feeDiscount;
+  final bool feeDiscountPercent;
+
+  /// The monthly fee this student really pays, from the fee of the class.
+  double netFee(double base) {
+    if (feeFree) return 0.0;
+    if (feeDiscount <= 0) return base;
+    final off = feeDiscountPercent ? base * feeDiscount / 100 : feeDiscount;
+    final r = base - off;
+    return r > 0 ? r : 0.0;
+  }
+
   const StudentInfo(
       {required this.id,
         required this.name,
@@ -20173,6 +20310,8 @@ class StudentInfo {
         this.emisId = '',
         this.certificate = '',
         this.feeFree = false,
+        this.feeDiscount = 0.0,
+        this.feeDiscountPercent = false,
         this.createdAt});
 
   /// For lists and reports: all numbers on one line, '' when there is none.
@@ -20857,6 +20996,11 @@ class SchoolService {
       final m = d.data();
       (names['${m['sectionId']}'] ??= []).add('${m['name'] ?? ''}');
     }
+    // each student once per section (a copy kept from the whole class is
+    // not listed again)
+    for (final k in names.keys.toList()) {
+      names[k] = _onePerPerson(names[k]!);
+    }
     // Sections only (divided classes), not whole undivided classes.
     final list = secs.docs
         .map(SectionInfo.fromDoc)
@@ -20935,8 +21079,9 @@ class SchoolService {
       final m = d.data();
       (names['${m['sectionId']}'] ??= []).add('${m['name'] ?? ''}');
     }
-    for (final l in names.values) {
-      l.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    for (final k in names.keys.toList()) {
+      names[k] = _onePerPerson(names[k]!)
+        ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
     }
     secs.sort((a, b) {
       final c = a.form.compareTo(b.form);
@@ -22119,6 +22264,10 @@ class SchoolService {
             sectionId: sectionId,
             studentNo: '${d.data()['studentNo'] ?? ''}'.trim(),
             feeFree: d.data()['feeFree'] == true,
+            feeDiscount: d.data()['feeDiscount'] is num
+                ? (d.data()['feeDiscount'] as num).toDouble()
+                : 0.0,
+            feeDiscountPercent: d.data()['feeDiscountPercent'] == true,
             createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
     ];
     // the same student saved twice in this section is listed once
@@ -22438,6 +22587,10 @@ Stream<List<StudentInfo>> watchAllStudents() =>
             emisId: '${d.data()['emisId'] ?? ''}'.trim(),
             certificate: '${d.data()['certificate'] ?? ''}'.trim(),
             feeFree: d.data()['feeFree'] == true,
+            feeDiscount: d.data()['feeDiscount'] is num
+                ? (d.data()['feeDiscount'] as num).toDouble()
+                : 0.0,
+            feeDiscountPercent: d.data()['feeDiscountPercent'] == true,
             createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
     ]);
 
@@ -26352,6 +26505,12 @@ final sec = await fs.yearCol('sections').doc(sid).get();
 if (sec.exists) {
 fee = appSettings.value.monthlyFees[SectionInfo.fromDoc(sec).form] ??
 0.0;
+final dv = st.data()?['feeDiscount'];
+final off = dv is num ? dv.toDouble() : 0.0;
+if (off > 0) {
+final cut = st.data()?['feeDiscountPercent'] == true ? fee * off / 100 : off;
+fee = fee - cut > 0 ? fee - cut : 0.0;
+}
 }
 }
 } catch (_) {}
@@ -35656,6 +35815,107 @@ content: Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
 }
 }
 
+/// Gives a student a standing monthly discount (an amount or a percentage of
+/// the class fee). It lowers the fee in Income, the report and the student's
+/// own fee page.
+Future<void> _setDiscount(StudentInfo s) async {
+final ctl = TextEditingController(
+text: s.feeDiscount > 0 ? _commaNum(s.feeDiscount) : '');
+var percent = s.feeDiscountPercent;
+String? err;
+final r = await showDialog<({double v, bool pct})>(
+context: context,
+builder: (c) => StatefulBuilder(
+builder: (c, setD) => AlertDialog(
+title: const Text('Discounted student'),
+content: SizedBox(
+width: 320,
+child: Column(mainAxisSize: MainAxisSize.min, children: [
+Text('${s.name} pays less than the fee of the class every month.',
+style: const TextStyle(fontSize: 13, color: Colors.black54)),
+const SizedBox(height: 12),
+Row(children: [
+ChoiceChip(
+label: const Text('Amount (USD)'),
+selected: !percent,
+onSelected: (_) => setD(() => percent = false),
+),
+const SizedBox(width: 8),
+ChoiceChip(
+label: const Text('Percent (%)'),
+selected: percent,
+onSelected: (_) => setD(() => percent = true),
+),
+]),
+const SizedBox(height: 12),
+TextField(
+controller: ctl,
+autofocus: true,
+keyboardType: const TextInputType.numberWithOptions(decimal: true),
+inputFormatters: const [_MoneyFormatter()],
+decoration: InputDecoration(
+labelText: percent ? 'Discount per month (%)' : 'Discount per month',
+errorText: err,
+border: const OutlineInputBorder(),
+isDense: true,
+),
+),
+]),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+FilledButton(
+onPressed: () {
+final v = _parseMoney(ctl.text) ?? 0.0;
+if (v <= 0) {
+setD(() => err = 'Enter the discount');
+return;
+}
+if (percent && v > 100) {
+setD(() => err = 'The percentage cannot be more than 100');
+return;
+}
+Navigator.pop(c, (v: v, pct: percent));
+},
+child: const Text('Save')),
+],
+),
+),
+);
+ctl.dispose();
+if (r == null || !mounted) return;
+final messenger = ScaffoldMessenger.of(context);
+try {
+await FirebaseFirestore.instance.yearCol('students').doc(s.id).update({
+'feeDiscount': r.v,
+'feeDiscountPercent': r.pct,
+}).timeout(const Duration(seconds: 30), onTimeout: () {
+throw Exception('Saving timed out. Check the internet connection.');
+});
+messenger.showSnackBar(SnackBar(content: Text('${s.name} is now discounted')));
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content: Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
+Future<void> _clearDiscount(StudentInfo s) async {
+final messenger = ScaffoldMessenger.of(context);
+try {
+await FirebaseFirestore.instance.yearCol('students').doc(s.id).update({
+'feeDiscount': FieldValue.delete(),
+'feeDiscountPercent': FieldValue.delete(),
+}).timeout(const Duration(seconds: 30), onTimeout: () {
+throw Exception('Saving timed out. Check the internet connection.');
+});
+messenger.showSnackBar(const SnackBar(content: Text('Discount removed')));
+} catch (e) {
+messenger.showSnackBar(SnackBar(
+content: Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
+}
+}
+
 Future<void> _deletePay(_Pay p) async {
 final ok = await showDialog<bool>(
 context: context,
@@ -36054,7 +36314,8 @@ style:
 const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600)),
 subtitle: Text(free
 ? '${cls == null ? '' : '$cls · '}No monthly fee'
-    : '${cls == null ? '' : '$cls · '}Paid ${_money(paid)} of ${_money(fee)}'),
+    : '${cls == null ? '' : '$cls · '}Paid ${_money(paid)} of ${_money(fee)}'
+'${s.feeDiscount > 0 ? ' · Discounted ${s.feeDiscountPercent ? '${_commaNum(s.feeDiscount)}%' : _money(s.feeDiscount)}' : ''}'),
 trailing: Row(
 mainAxisSize: MainAxisSize.min,
 children: [
@@ -36070,21 +36331,58 @@ Text('Due ${_money(bal)}',
 style: const TextStyle(fontSize: 11, color: Colors.black54)),
 ],
 ),
-PopupMenuButton<bool>(
-tooltip: free ? 'Charge the fee again' : 'Make free',
+PopupMenuButton<String>(
+tooltip: 'Fee options',
 icon: const Icon(Icons.more_vert, size: 20),
 padding: EdgeInsets.zero,
-onSelected: (v) => _setFree(s, v),
+onSelected: (v) {
+if (v == 'free') {
+_setFree(s, true);
+} else if (v == 'charge') {
+_setFree(s, false);
+} else if (v == 'discount') {
+_setDiscount(s);
+} else if (v == 'nodiscount') {
+_clearDiscount(s);
+}
+},
 itemBuilder: (_) => [
-PopupMenuItem<bool>(
-value: !free,
+if (free)
+const PopupMenuItem<String>(
+value: 'charge',
 child: Row(children: [
-Icon(free ? Icons.undo : Icons.volunteer_activism_outlined,
-size: 18),
-const SizedBox(width: 8),
-Text(free ? 'Charge fee again' : 'Make free'),
+Icon(Icons.undo, size: 18),
+SizedBox(width: 8),
+Text('Charge fee again'),
+]),
+)
+else ...[
+const PopupMenuItem<String>(
+value: 'free',
+child: Row(children: [
+Icon(Icons.volunteer_activism_outlined, size: 18),
+SizedBox(width: 8),
+Text('Make free'),
 ]),
 ),
+PopupMenuItem<String>(
+value: 'discount',
+child: Row(children: [
+const Icon(Icons.percent, size: 18),
+const SizedBox(width: 8),
+Text(s.feeDiscount > 0 ? 'Edit discount' : 'Make discounted'),
+]),
+),
+if (s.feeDiscount > 0)
+const PopupMenuItem<String>(
+value: 'nodiscount',
+child: Row(children: [
+Icon(Icons.money_off, size: 18),
+SizedBox(width: 8),
+Text('Remove discount'),
+]),
+),
+],
 ],
 ),
 ],
@@ -36106,7 +36404,7 @@ for (var i = 0; i < students.length; i++)
 (
 i: i,
 s: students[i],
-fee: students[i].feeFree ? 0.0 : feeOf(students[i]),
+fee: students[i].netFee(feeOf(students[i])),
 paid: _paysOf(students[i], pays)
     .fold<double>(0, (a, p) => a + p.amount + p.discount),
 cash: _paysOf(students[i], pays).fold<double>(0, (a, p) => a + p.amount),
@@ -36179,12 +36477,7 @@ cls: all ? secOf[r.s.sectionId]?.label : null),
 /// class by class, each with the fee of his / her own form.
 Widget _allBody(List<SectionInfo> whole) {
 if (whole.isEmpty) {
-return const Center(
-child: Padding(
-padding: EdgeInsets.all(24),
-child: Text('There are no classes yet.', textAlign: TextAlign.center),
-),
-);
+return _emptyYearView(context);
 }
 final order = {for (var i = 0; i < whole.length; i++) whole[i].id: i};
 return StreamBuilder<List<StudentInfo>>(
@@ -37331,24 +37624,26 @@ final fee = appSettings.value.monthlyFees[sec.form] ?? 0.0;
 final mine = [for (final s in students) if (s.sectionId == sec.id) s]
 ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 var paidN = 0, partialN = 0, unpaidN = 0, freeN = 0;
-var coll = 0.0, dsc = 0.0, due = 0.0;
+var coll = 0.0, dsc = 0.0, due = 0.0, expd = 0.0;
 for (final s in mine) {
 if (s.feeFree) {
 freeN++; // free students are not charged
 continue;
 }
+final sfee = s.netFee(fee); // after the student's standing discount
+expd += sfee;
 final t = twins[s.id];
 final other = t != null && t != s.id ? t : null;
 final c = (cash[s.id] ?? 0) + (other == null ? 0 : (cash[other] ?? 0));
 final dd = (disc[s.id] ?? 0) + (other == null ? 0 : (disc[other] ?? 0));
 final settled = c + dd;
-final owed = fee - settled > 0 ? fee - settled : 0.0;
+final owed = sfee - settled > 0 ? sfee - settled : 0.0;
 coll += c;
 dsc += dd;
 due += owed;
 if (settled <= 0) {
 unpaidN++;
-} else if (settled >= fee) {
+} else if (settled >= sfee) {
 paidN++;
 } else {
 partialN++;
@@ -37356,7 +37651,7 @@ partialN++;
 if (owed > 0) owe.add(_FinOwe(s.name, sec.label, s.phoneText, settled, owed));
 }
 rows.add(_FinClassRow(sec.label, mine.length, paidN, partialN, unpaidN, fee,
-fee * (mine.length - freeN), coll, dsc, due));
+expd, coll, dsc, due));
 }
 return _FinData(secs, rows, owe);
 }
