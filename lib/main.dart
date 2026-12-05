@@ -26452,8 +26452,13 @@ final d = fee - paidOf(k) - discOf(k);
 return fee > 0 && d > 0 ? d : 0.0;
 }
 
-final totalPaid = months.fold(0.0, (a, k) => a + paidOf(k));
-final totalDue = months.fold(0.0, (a, k) => a + dueOf(k));
+final openList = byMonth[_kOpening] ?? const <_Pay>[];
+final openCharge = openList.fold(0.0, (a, p) => a + p.charge);
+final openPaid = openList.fold(0.0, (a, p) => a + p.amount + p.discount);
+final openDue = openCharge - openPaid > 0 ? openCharge - openPaid : 0.0;
+final totalPaid = months.fold(0.0, (a, k) => a + paidOf(k)) +
+openList.fold(0.0, (a, p) => a + p.amount);
+final totalDue = months.fold(0.0, (a, k) => a + dueOf(k)) + openDue;
 return ListView(
 padding: const EdgeInsets.fromLTRB(12, 14, 12, 24),
 children: [
@@ -35114,12 +35119,18 @@ return cur.isEmpty ? n : '$cur $n';
 
 /// One payment (Firestore: payments/{id}). `month` is the fee month it pays
 /// for ("2026-11"); `date` is the day the money was received.
+/// "Month" key of the balance a student owed before the fees were recorded
+/// here (added with "Add previous balance"). Payments made against it use the
+/// same key.
+const String _kOpening = 'opening-balance';
+
 class _Pay {
 final String id, studentId, month, method, note, date;
 final double amount; // money received
 final double discount; // amount forgiven for this month
+final double charge; // previous balance added (month == _kOpening only)
 const _Pay(this.id, this.studentId, this.month, this.method, this.note,
-this.date, this.amount, {this.discount = 0.0});
+this.date, this.amount, {this.discount = 0.0, this.charge = 0.0});
 
 factory _Pay.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
 final m = d.data() ?? {};
@@ -35133,6 +35144,7 @@ d.id,
 '${m['date'] ?? ''}',
 a is num ? a.toDouble() : 0.0,
 discount: m['discount'] is num ? (m['discount'] as num).toDouble() : 0.0,
+charge: m['charge'] is num ? (m['charge'] as num).toDouble() : 0.0,
 );
 }
 }
@@ -35270,11 +35282,12 @@ FilledButton(onPressed: _submit, child: const Text('Save')),
 }
 
 class _SettleInput {
-final double discount, amount;
+final double discount, amount, addPrev;
 final String method, note;
 final DateTime date;
 const _SettleInput(
-this.discount, this.amount, this.method, this.date, this.note);
+this.discount, this.amount, this.method, this.date, this.note,
+{this.addPrev = 0.0});
 }
 
 /// "Modify" screen of a payment: shows the previous due and current due and
@@ -35297,6 +35310,7 @@ State<_SettleDialog> createState() => _SettleDialogState();
 
 class _SettleDialogState extends State<_SettleDialog> {
 final _discount = TextEditingController();
+final _addPrev = TextEditingController();
 late final _amount =
 TextEditingController(text: _commaNum(widget.prevDue + widget.currDue));
 final _note = TextEditingController();
@@ -35308,6 +35322,7 @@ String? _error;
 @override
 void dispose() {
 _discount.dispose();
+_addPrev.dispose();
 _amount.dispose();
 _note.dispose();
 super.dispose();
@@ -35318,9 +35333,11 @@ _parseMoney(c.text) ?? 0.0;
 
 double get _disc => _num(_discount);
 
+double get _extraPrev => _num(_addPrev);
+
 double get _total {
 final c = widget.currDue - _disc;
-return widget.prevDue + (c > 0 ? c : 0.0);
+return widget.prevDue + _extraPrev + (c > 0 ? c : 0.0);
 }
 
 Future<void> _pickDate() async {
@@ -35339,12 +35356,15 @@ if (dsc > widget.currDue) {
 setState(() => _error = 'The discount cannot be more than the current due.');
 return;
 }
-if (amt <= 0 && dsc <= 0) {
-setState(() => _error = 'Enter a discount or the amount received.');
+if (amt <= 0 && dsc <= 0 && _extraPrev <= 0) {
+setState(() =>
+_error = 'Enter a previous balance, a discount or the amount received.');
 return;
 }
 Navigator.pop(
-context, _SettleInput(dsc, amt, _method, _date, _note.text.trim()));
+context,
+_SettleInput(dsc, amt, _method, _date, _note.text.trim(),
+addPrev: _extraPrev));
 }
 
 Widget _kv(String k, String v, {Color? color, bool bold = false}) => Padding(
@@ -35378,6 +35398,22 @@ color: widget.prevDue > 0 ? kRed : kGreen),
 _kv('Current due', _money(widget.currDue),
 color: widget.currDue > 0 ? kRed : kGreen),
 const SizedBox(height: 8),
+TextField(
+controller: _addPrev,
+keyboardType: const TextInputType.numberWithOptions(decimal: true),
+inputFormatters: const [_MoneyFormatter()],
+decoration: const InputDecoration(
+labelText: 'Add previous balance (optional)',
+helperText: 'Money the student owed before this month',
+border: OutlineInputBorder(),
+isDense: true,
+),
+onChanged: (_) => setState(() {
+_error = null;
+if (!_amountEdited) _amount.text = _commaNum(_total);
+}),
+),
+const SizedBox(height: 10),
 TextField(
 controller: _discount,
 keyboardType: const TextInputType.numberWithOptions(decimal: true),
@@ -35527,6 +35563,7 @@ if (d != null) _setMonth(d);
 Future<void> _settle(
 StudentInfo s, {
 required List<({String month, double due})> prev,
+double addPrev = 0.0,
 required double discount,
 required double received,
 required String method,
@@ -35553,6 +35590,22 @@ batch.set(_col.doc(), {
 });
 }
 
+if (addPrev > 0) {
+// the balance the student owed before - kept as its own record
+batch.set(_col.doc(), {
+'studentId': s.id,
+'sectionId': s.sectionId,
+'month': _kOpening,
+'amount': 0.0,
+'discount': 0.0,
+'charge': addPrev,
+'method': method,
+'date': dateStr,
+'note': note.isEmpty ? 'Previous balance' : note,
+'createdBy': uid,
+'createdAt': FieldValue.serverTimestamp(),
+});
+}
 var rest = received;
 for (final p in prev) {
 final a = rest < p.due ? rest : p.due;
@@ -35687,6 +35740,12 @@ settled[p.month] = (settled[p.month] ?? 0) + p.amount + p.discount;
 // previous dues: every month from the first month this student has a
 // record up to the month before the selected one
 final prev = <({String month, double due})>[];
+// balance added by hand ("Add previous balance") minus what was paid on it
+final openCharge = all
+    .where((p) => p.month == _kOpening)
+    .fold<double>(0, (a, p) => a + p.charge);
+final openDue = openCharge - (settled[_kOpening] ?? 0);
+if (openDue > 0) prev.add((month: _kOpening, due: openDue));
 if (fee > 0) {
 final earlier = [for (final p in all) if (p.month.compareTo(cur) < 0) p.month]
 ..sort();
@@ -35809,8 +35868,18 @@ methods: methods,
 );
 if (r == null) return;
 if (ctx.mounted) Navigator.pop(ctx);
+final prev2 = [...prev];
+if (r.addPrev > 0) {
+final i = prev2.indexWhere((p) => p.month == _kOpening);
+if (i >= 0) {
+prev2[i] = (month: _kOpening, due: prev2[i].due + r.addPrev);
+} else {
+prev2.insert(0, (month: _kOpening, due: r.addPrev));
+}
+}
 await _settle(s,
-prev: prev,
+prev: prev2,
+addPrev: r.addPrev,
 discount: r.discount,
 received: r.amount,
 method: r.method,
