@@ -6672,7 +6672,7 @@ class _UploadDialogState extends State<UploadDialog> {
         subject: r.subject,
         form: r.form,
         title: 'Imtixaanka ${r.subject} · ${r.form}',
-        body: 'Fadlan macalin, waxaa lagaa sugayaa imtixaanka '
+        body: 'Fadlan macalin, waxaa laguu magacaabay imtixaanka '
             '${r.subject} (${r.form}). Fadlan soo gudbi warqadda imtixaanka.',
       );
       return ok
@@ -41029,8 +41029,13 @@ final bool cheated;
 /// Subjects of this exam that count as cheated (the student cheated in
 /// some subjects only). Their marks are left out of the total and average.
 final Set<String> cheatedSubs;
+
+/// subject -> uid of the person who entered that mark.
+final Map<String, String> enteredBy;
 const ResultMarks(this.marks,
-{this.cheated = false, this.cheatedSubs = const <String>{}});
+{this.cheated = false,
+this.cheatedSubs = const <String>{},
+this.enteredBy = const <String, String>{}});
 double get total => marks.values.fold(0.0, (a, b) => a + b);
 double? get average => marks.isEmpty ? null : total / marks.length;
 }
@@ -41146,6 +41151,85 @@ return _twinCache; // no access: work without twins
 }
 }
 
+// ---- who entered the marks ----------------------------------------------
+static Map<String, String> _userNames = {};
+static DateTime? _userNamesAt;
+
+/// uid -> name of the users (cached for a few minutes). Only the people who
+/// may read the users list (administrators) get names.
+static Future<Map<String, String>> userNames() async {
+final at = _userNamesAt;
+if (at != null && DateTime.now().difference(at) < const Duration(minutes: 5)) {
+return _userNames;
+}
+_userNamesAt = DateTime.now();
+try {
+final q = await FirebaseFirestore.instance.collection('users').get();
+_userNames = {
+for (final d in q.docs)
+d.id: '${d.data()['name'] ?? ''}'.trim().isNotEmpty
+? '${d.data()['name']}'.trim()
+    : '${d.data()['email'] ?? ''}'.trim(),
+};
+} catch (_) {}
+return _userNames;
+}
+
+/// The fields to write for a save of [marks] over the stored document
+/// [old]: only the subjects that were really changed are credited to the
+/// signed-in person; the others keep the person who entered them.
+({Map<String, dynamic> data, List<Object> fields}) _authored(
+Map<String, dynamic> base, Map<String, double> marks, Map<String, dynamic>? old) {
+final oldMarks = _marksOf(old?['marks']);
+final oldBy = <String, String>{
+if (old?['enteredBy'] is Map)
+for (final e in (old!['enteredBy'] as Map).entries) '${e.key}': '${e.value}',
+};
+final legacy = old != null && old['enteredBy'] is! Map ? '${old['updatedBy'] ?? ''}' : '';
+final by = <String, dynamic>{};
+final fields = <Object>[...base.keys];
+for (final e in marks.entries) {
+final changed = oldMarks[e.key] != e.value;
+final who = changed
+? (_uid ?? '')
+    : (oldBy[e.key] ?? (legacy.isNotEmpty ? legacy : (_uid ?? '')));
+if (who.isEmpty) continue;
+if (changed || oldBy[e.key] != who) {
+by[e.key] = who;
+fields.add(FieldPath(['enteredBy', e.key]));
+}
+}
+for (final k in oldBy.keys) {
+if (!marks.containsKey(k)) {
+by[k] = FieldValue.delete();
+fields.add(FieldPath(['enteredBy', k]));
+}
+}
+return (
+data: {...base, if (by.isNotEmpty) 'enteredBy': by},
+fields: fields,
+);
+}
+
+/// subject -> uid for the given documents (the newest entry wins).
+static Map<String, String> _authors(List<Map<String, dynamic>> docs) {
+final l = [...docs]..sort((a, b) => _ts(a).compareTo(_ts(b)));
+final out = <String, String>{};
+for (final d in l) {
+final by = d['enteredBy'];
+final last = '${d['updatedBy'] ?? ''}';
+final marks = _marksOf(d['marks']);
+for (final k in marks.keys) {
+if (by is Map && by['$k'] != null) {
+out[k] = '${by[k]}';
+} else if (last.isNotEmpty) {
+out[k] = last;
+}
+}
+}
+return out;
+}
+
 static int _ts(Map<String, dynamic> d) {
 final t = d['updatedAt'];
 return t is Timestamp ? t.millisecondsSinceEpoch : 0;
@@ -41189,7 +41273,12 @@ final docs = [
 if (raw[id] != null) raw[id]!,
 if (t != null && raw[t] != null) raw[t]!,
 ];
-out[id] = ResultMarks(_visibleMarks(_merge(docs)));
+final vis = _visibleMarks(_merge(docs));
+final au = _authors(docs);
+out[id] = ResultMarks(vis, enteredBy: {
+for (final e in au.entries)
+if (vis.containsKey(e.key)) e.key: e.value
+});
 }
 // the cheating list: no marks count, the student shows "Cheated"
 for (final id in CheatService.idsOf(exam)) {
@@ -41392,6 +41481,12 @@ closedFor(SchoolService.formOf(it.$1)))
 for (final it in items) {
 _checkTotal(exam, it.$1.name, it.$2, SchoolService.formOf(it.$1));
 }
+final olds = <String, Map<String, dynamic>>{};
+try {
+for (final d in (await _col.where('exam', isEqualTo: exam).get()).docs) {
+olds[d.id] = d.data();
+}
+} catch (_) {}
 Future<void> write(List<(String, String, Map<String, double>)> rows) async {
 for (var i = 0; i < rows.length; i += 400) {
 final batch = _db.batch();
@@ -41400,14 +41495,15 @@ final ref = _col.doc(_id(r.$1, exam));
 if (r.$3.isEmpty) {
 batch.delete(ref);
 } else {
-batch.set(ref, {
+final a = _authored({
 'studentId': r.$1,
 'sectionId': r.$2,
 'exam': exam,
 'marks': r.$3,
 'updatedBy': _uid,
 'updatedAt': FieldValue.serverTimestamp(),
-});
+}, r.$3, olds[ref.id]);
+batch.set(ref, a.data, SetOptions(mergeFields: a.fields));
 }
 }
 await batch.commit().timeout(const Duration(seconds: 30), onTimeout: () {
@@ -41443,14 +41539,19 @@ final ref = _col.doc(_id(id, exam));
 if (marks.isEmpty) {
 batch.delete(ref);
 } else {
-batch.set(ref, {
+Map<String, dynamic>? old;
+try {
+old = (await ref.get()).data();
+} catch (_) {}
+final a = _authored({
 'studentId': id,
 'sectionId': id == s.id ? s.sectionId : (_stuSection[id] ?? s.sectionId),
 'exam': exam,
 'marks': marks,
 'updatedBy': _uid,
 'updatedAt': FieldValue.serverTimestamp(),
-});
+}, marks, old);
+batch.set(ref, a.data, SetOptions(mergeFields: a.fields));
 }
 }
 await batch.commit().timeout(const Duration(seconds: 30), onTimeout: () {
@@ -41522,17 +41623,22 @@ return _keepClosed(cur, marks, closed);
 Future<void> save(StudentInfo s, String exam, Map<String, double> marks) async {
 marks = await _keepComplete(s.id, exam, SchoolService.formOf(s), marks);
 _checkTotal(exam, s.name, marks, SchoolService.formOf(s));
-Future<void> put(String id, String sectionId) {
+Future<void> put(String id, String sectionId) async {
 final ref = _col.doc(_id(id, exam));
 if (marks.isEmpty) return ref.delete();
-return ref.set({
+Map<String, dynamic>? old;
+try {
+old = (await ref.get()).data();
+} catch (_) {}
+final a = _authored({
 'studentId': id,
 'sectionId': sectionId,
 'exam': exam,
 'marks': marks,
 'updatedBy': _uid,
 'updatedAt': FieldValue.serverTimestamp(),
-});
+}, marks, old);
+return ref.set(a.data, SetOptions(mergeFields: a.fields));
 }
 
 // the same marks go to the twin copy of the student (whole class <->
@@ -44015,6 +44121,33 @@ Expanded(
 child: Column(
 crossAxisAlignment: CrossAxisAlignment.start,
 children: [
+if (isSchoolAdmin && r != null && r.enteredBy.isNotEmpty)
+FutureBuilder<Map<String, String>>(
+future: ResultService.userNames(),
+builder: (_, un) {
+final names = <String>{
+for (final u in r.enteredBy.values)
+(un.data?[u] ?? '').isNotEmpty ? un.data![u]! : '...',
+}..remove('...');
+if (names.isEmpty) return const SizedBox.shrink();
+return Padding(
+padding: const EdgeInsets.only(bottom: 2),
+child: Row(mainAxisSize: MainAxisSize.min, children: [
+Icon(Icons.edit_note,
+size: 14, color: Colors.teal.shade700),
+const SizedBox(width: 4),
+Flexible(
+child: Text('Entered by ${names.join(', ')}',
+maxLines: 1,
+overflow: TextOverflow.ellipsis,
+style: TextStyle(
+fontSize: 11.5,
+fontWeight: FontWeight.w600,
+color: Colors.teal.shade700))),
+]),
+);
+},
+),
 Text(s.name,
 maxLines: 2,
 overflow: TextOverflow.ellipsis,
