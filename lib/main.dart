@@ -41656,6 +41656,57 @@ throw Exception('Saving timed out. Check the internet connection.');
 }
 }
 
+/// One line above the list of students: who entered the marks, and for how
+/// many students (administrator only).
+class _EnteredByLine extends StatelessWidget {
+final List<StudentInfo> students;
+final Map<String, ResultMarks> results;
+const _EnteredByLine({required this.students, required this.results});
+
+@override
+Widget build(BuildContext context) {
+final count = <String, int>{};
+for (final st in students) {
+final r = results[st.id];
+if (r == null) continue;
+for (final u in r.enteredBy.values.toSet()) {
+count[u] = (count[u] ?? 0) + 1;
+}
+}
+if (count.isEmpty) return const SizedBox.shrink();
+return FutureBuilder<Map<String, String>>(
+future: ResultService.userNames(),
+builder: (_, un) {
+final parts = <String>[];
+final ids = count.keys.toList()
+..sort((a, b) => count[b]!.compareTo(count[a]!));
+for (final u in ids) {
+final n = (un.data?[u] ?? '').trim();
+if (n.isNotEmpty) parts.add('$n (${count[u]})');
+}
+if (parts.isEmpty) return const SizedBox.shrink();
+return Padding(
+padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+child: Align(
+alignment: Alignment.centerLeft,
+child: Row(mainAxisSize: MainAxisSize.min, children: [
+Icon(Icons.edit_note, size: 16, color: Colors.teal.shade700),
+const SizedBox(width: 6),
+Flexible(
+child: Text('Entered by: ${parts.join(' · ')}',
+style: TextStyle(
+fontSize: 12.5,
+fontWeight: FontWeight.w600,
+color: Colors.teal.shade700)),
+),
+]),
+),
+);
+},
+);
+}
+}
+
 class _ExamPicker extends StatelessWidget {
 final String value;
 final ValueChanged<String> onChanged;
@@ -44047,6 +44098,8 @@ _pinned.clear();
 ]),
 ),
 ),
+if (isSchoolAdmin)
+_EnteredByLine(students: students, results: results),
 Expanded(
 child: students.isEmpty
 ? const Center(child: Text('This group has no students yet.'))
@@ -44121,33 +44174,6 @@ Expanded(
 child: Column(
 crossAxisAlignment: CrossAxisAlignment.start,
 children: [
-if (isSchoolAdmin && r != null && r.enteredBy.isNotEmpty)
-FutureBuilder<Map<String, String>>(
-future: ResultService.userNames(),
-builder: (_, un) {
-final names = <String>{
-for (final u in r.enteredBy.values)
-(un.data?[u] ?? '').isNotEmpty ? un.data![u]! : '...',
-}..remove('...');
-if (names.isEmpty) return const SizedBox.shrink();
-return Padding(
-padding: const EdgeInsets.only(bottom: 2),
-child: Row(mainAxisSize: MainAxisSize.min, children: [
-Icon(Icons.edit_note,
-size: 14, color: Colors.teal.shade700),
-const SizedBox(width: 4),
-Flexible(
-child: Text('Entered by ${names.join(', ')}',
-maxLines: 1,
-overflow: TextOverflow.ellipsis,
-style: TextStyle(
-fontSize: 11.5,
-fontWeight: FontWeight.w600,
-color: Colors.teal.shade700))),
-]),
-);
-},
-),
 Text(s.name,
 maxLines: 2,
 overflow: TextOverflow.ellipsis,
