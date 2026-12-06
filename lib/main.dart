@@ -19947,6 +19947,34 @@ class SectionInfo {
   }
 }
 
+/// Two records with the same form + name (two "1A-A") are one section. An
+/// EMPTY twin is left out when another record of that name holds students.
+/// Nothing is deleted, and a twin that has students is never left out. If
+/// every twin is empty, one is kept. [counts] = section id -> students.
+List<SectionInfo> sectionsWithoutEmptyTwins(
+    List<SectionInfo> all, Map<String, int> counts) {
+  final groups = <String, List<SectionInfo>>{};
+  for (final s in all) {
+    (groups['${s.form}|${s.name.trim().toUpperCase()}'] ??= []).add(s);
+  }
+  final hide = <String>{};
+  for (final g in groups.values) {
+    if (g.length < 2) continue;
+    final full = g.where((x) => (counts[x.id] ?? 0) > 0).toList();
+    if (full.isNotEmpty) {
+      for (final x in g) {
+        if ((counts[x.id] ?? 0) == 0) hide.add(x.id);
+      }
+    } else {
+      final sorted = [...g]..sort((a, b) => a.id.compareTo(b.id));
+      for (final x in sorted.skip(1)) {
+        hide.add(x.id);
+      }
+    }
+  }
+  return [for (final x in all) if (!hide.contains(x.id)) x];
+}
+
 /// One duplicate found while uploading a student list.
 /// What an upload did (shown to the person afterwards).
 typedef ImportOutcome = ({
@@ -21001,11 +21029,11 @@ class SchoolService {
     for (final k in names.keys.toList()) {
       names[k] = _onePerPerson(names[k]!);
     }
-    // Sections only (divided classes), not whole undivided classes.
-    final list = secs.docs
-        .map(SectionInfo.fromDoc)
-        .where((s) => s.isSub)
-        .toList()
+    // Sections only (divided classes), not whole undivided classes. A
+    // section saved twice is listed once (the empty copy is left out).
+    final list = sectionsWithoutEmptyTwins(
+        secs.docs.map(SectionInfo.fromDoc).where((s) => s.isSub).toList(),
+        {for (final e in names.entries) e.key: e.value.length})
       ..sort((a, b) {
         final c = a.form.compareTo(b.form);
         return c != 0
@@ -21065,12 +21093,12 @@ class SchoolService {
       })> _loadSectionsPrintData() async {
     // Only the divided SECTIONS (1A-A, 1A-B ...) are printed / downloaded,
     // never a whole undivided class.
-    final secs = (await _sections.get())
+    final allSecs = (await _sections.get())
         .docs
         .map(SectionInfo.fromDoc)
         .where((s) => s.isSub)
         .toList();
-    if (secs.isEmpty) {
+    if (allSecs.isEmpty) {
       throw Exception('There are no sections to export yet. '
           'Divide a class into sections first.');
     }
@@ -21083,6 +21111,10 @@ class SchoolService {
       names[k] = _onePerPerson(names[k]!)
         ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
     }
+    // a section saved twice (two "1A-A") is printed once: the empty copy
+    // is left out when the other one holds the students
+    final secs = sectionsWithoutEmptyTwins(
+        allSecs, {for (final e in names.entries) e.key: e.value.length});
     secs.sort((a, b) {
       final c = a.form.compareTo(b.form);
       return c != 0 ? c : a.name.toLowerCase().compareTo(b.name.toLowerCase());
@@ -22677,6 +22709,7 @@ sectionId: '${d.data()['sectionId'] ?? ''}',
 dateKey: '${d.data()['date'] ?? ''}',
 subject: '${d.data()['subject'] ?? ''}',
 records: _recordsOf(d.data()['records']),
+notes: _recordsOf(d.data()['notes']),
 ),
 ];
 }
@@ -22975,10 +23008,23 @@ Expanded(child: _highlighted(context, nm, tokens)),
 /// Students of a class, each counted once: the whole-class record when there
 /// is one, otherwise the sum of its sections.
 static int _classTotal(List<SectionInfo> list, Map<String, int> counts) {
-final whole = list.where((s) => !s.isSub);
-final pick = whole.isNotEmpty ? whole : list;
-return pick.fold<int>(0, (a, s) => a + (counts[s.id] ?? 0));
+final whole = list
+    .where((s) => !s.isSub)
+    .fold<int>(0, (a, s) => a + (counts[s.id] ?? 0));
+if (whole > 0) return whole;
+// no (or an empty leftover) whole-class record: count its sections
+return list
+    .where((s) => s.isSub)
+    .fold<int>(0, (a, s) => a + (counts[s.id] ?? 0));
 }
+
+/// Two records with the same form + name (two "1A-A") are one section.
+/// An EMPTY twin is hidden when another record of that name holds
+/// students. Nothing is deleted, and a twin that has students is never
+/// hidden. If every twin is empty, one is shown.
+static List<SectionInfo> _withoutEmptyTwins(
+List<SectionInfo> all, Map<String, int> counts) =>
+sectionsWithoutEmptyTwins(all, counts);
 
 /// A class: a plain card when it is not divided, otherwise a card that
 /// holds its sections (1B -> 1B-A, 1B-B, 1B-C).
@@ -23182,16 +23228,16 @@ textAlign: TextAlign.center,
 ),
 );
 }
-// form -> class (A, B, C...) -> its sections
-final byForm = <String, Map<String, List<SectionInfo>>>{};
-for (final s in sections) {
-(byForm[s.form] ??= {}).putIfAbsent(s.classKey, () => []).add(s);
-}
-final forms = byForm.keys.toList()..sort();
 return StreamBuilder<Map<String, int>>(
 stream: _countStream,
 builder: (context, cs) {
 final counts = cs.data ?? const <String, int>{};
+// form -> class (A, B, C...) -> its sections (twins merged)
+final byForm = <String, Map<String, List<SectionInfo>>>{};
+for (final s in _withoutEmptyTwins(sections, counts)) {
+(byForm[s.form] ??= {}).putIfAbsent(s.classKey, () => []).add(s);
+}
+final forms = byForm.keys.toList()..sort();
 // Students are only loaded while the person is searching.
 return StreamBuilder<List<StudentInfo>>(
 stream: searching ? _stuStream : null,
@@ -25069,7 +25115,47 @@ if (free.length != 1) continue; // unclear: leave both students alone
 used.add(free.first.id);
 pairs.add((from: free.first, to: s));
 }
-if (pairs.isEmpty) {
+// the SAME student saved twice inside one section (e.g. one copy with an
+// ID and one without): keep the fullest record, remove the other
+final inPairs = {for (final p in pairs) p.from.id};
+final bySame = <String, List<StudentInfo>>{};
+for (final s in all) {
+if (inPairs.contains(s.id) || !secById.containsKey(s.sectionId)) continue;
+bySame.putIfAbsent('${s.sectionId}|${norm(s.name)}', () => []).add(s);
+}
+// students that the saved sections of the OTHER exams point to: keep
+// those, so those exams keep their sections
+final inLayouts = <String, int>{};
+try {
+final lay = await FirebaseFirestore.instance.yearCol('examLayouts').get();
+for (final d in lay.docs) {
+final raw = d.data()['students'];
+if (raw is! String) continue;
+final m = jsonDecode(raw);
+if (m is Map) {
+for (final k in m.keys) {
+inLayouts['$k'] = (inLayouts['$k'] ?? 0) + 1;
+}
+}
+}
+} catch (_) {}
+int score(StudentInfo s) =>
+(inLayouts[s.id] ?? 0) * 8 +
+(s.studentNo.isNotEmpty ? 4 : 0) +
+(s.accountUid.isNotEmpty ? 2 : 0) +
+(s.phoneText.isNotEmpty ? 1 : 0);
+final same = <({StudentInfo keep, List<StudentInfo> drop})>[];
+for (final g in bySame.values) {
+if (g.length < 2) continue;
+final l = [...g]..sort((a, b) {
+final c = score(b).compareTo(score(a));
+if (c != 0) return c;
+return (a.createdAt ?? DateTime(2100)).compareTo(b.createdAt ?? DateTime(2100));
+});
+same.add((keep: l.first, drop: l.sublist(1)));
+}
+final sameCount = same.fold<int>(0, (a, g) => a + g.drop.length);
+if (pairs.isEmpty && same.isEmpty) {
 _toast('No duplicate students found.');
 return;
 }
@@ -25077,19 +25163,28 @@ final ok = await showDialog<bool>(
 context: context,
 builder: (ctx) => AlertDialog(
 title: const Text('Merge duplicate students?'),
-content: Text('${pairs.length} students exist twice: once in a '
-'divided section (like 1A - Section A, no phone) and once in the '
-'whole class (like 1A, with a phone).\n\n'
-'The phone number will be copied to the student in the section, '
-'and the copy in the whole class will be deleted. This cannot be '
-'undone.'),
+content: Text([
+if (pairs.isNotEmpty)
+'${pairs.length} students exist twice: once in a divided section '
+'(like 1A - Section A, no phone) and once in the whole class '
+'(like 1A, with a phone). The phone number is copied to the student '
+'in the section and the copy in the whole class is deleted.',
+if (sameCount > 0)
+'$sameCount students are saved twice in the SAME section (for '
+'example one copy with an ID and one without). The fullest record '
+'is kept (ID, phone, login) and the other is deleted. The marks '
+'of every exam, the payments and other records of the deleted copy '
+'are moved to the kept student (marks already on the kept student '
+'win).',
+'This cannot be undone.',
+].join('\n\n')),
 actions: [
 TextButton(
 onPressed: () => Navigator.pop(ctx, false),
 child: const Text('Cancel')),
 FilledButton(
 onPressed: () => Navigator.pop(ctx, true),
-child: Text('Merge ${pairs.length}')),
+child: Text('Merge ${pairs.length + sameCount}')),
 ],
 ),
 );
@@ -25120,7 +25215,99 @@ batch.delete(col.doc(p.from.id));
 }
 await batch.commit();
 }
-_toast('Merged ${pairs.length} students.');
+// same-section duplicates
+var removed = 0;
+// Moves the marks (in EVERY exam), payments and records of a copy that is
+// going to be deleted to the student that is kept.
+Future<void> moveData(String dropId, StudentInfo keep) async {
+final res = await db
+    .yearCol('results')
+    .where('studentId', isEqualTo: dropId)
+    .get();
+for (final r in res.docs) {
+final dm = r.data();
+final exam = '${dm['exam'] ?? ''}';
+if (exam.isEmpty) continue;
+final kref = db.yearCol('results').doc(ResultService._id(keep.id, exam));
+final km = (await kref.get()).data();
+Map<String, dynamic> asMap(Object? o) =>
+o is Map ? {for (final e in o.entries) '${e.key}': e.value} : {};
+final marks = {...asMap(dm['marks']), ...asMap(km?['marks'])};
+final by = {...asMap(dm['enteredBy']), ...asMap(km?['enteredBy'])};
+final b = db.batch();
+b.set(kref, {
+...dm,
+...?km,
+'studentId': keep.id,
+'sectionId': keep.sectionId,
+'exam': exam,
+'marks': marks,
+if (by.isNotEmpty) 'enteredBy': by,
+});
+b.delete(r.reference);
+await b.commit();
+}
+for (final c in [
+'payments',
+'studentLog',
+'studentLeaves',
+'discipline',
+'cheating'
+]) {
+final q = await db
+    .yearCol(c)
+    .where('studentId', isEqualTo: dropId)
+    .get();
+for (var i = 0; i < q.docs.length; i += 400) {
+final b = db.batch();
+for (final d in q.docs.skip(i).take(400)) {
+b.update(d.reference, {'studentId': keep.id});
+}
+await b.commit();
+}
+}
+}
+
+for (final g in same) {
+final del = <StudentInfo>[];
+for (final d in g.drop) {
+await moveData(d.id, g.keep);
+del.add(d);
+}
+if (del.isEmpty) continue;
+final k = g.keep;
+final src = del.firstWhere(
+(d) => d.phoneText.isNotEmpty || d.accountUid.isNotEmpty,
+orElse: () => del.first);
+final batch = db.batch();
+final fill = <String, dynamic>{
+if (k.studentNo.isEmpty && src.studentNo.isNotEmpty)
+'studentNo': src.studentNo,
+if (k.phoneText.isEmpty && src.phoneText.isNotEmpty) ...{
+'phone': src.phones.isNotEmpty ? src.phones.first : src.phone,
+'phones': src.phones.isNotEmpty ? src.phones : [src.phone],
+'username': src.phones.isNotEmpty ? src.phones.first : src.phone,
+},
+if (k.accountUid.isEmpty && src.accountUid.isNotEmpty)
+'accountUid': src.accountUid,
+};
+if (fill.isNotEmpty) {
+batch.update(col.doc(k.id), {
+...fill,
+'updatedAt': FieldValue.serverTimestamp(),
+});
+if (fill['accountUid'] != null) {
+batch.set(db.collection('users').doc('${fill['accountUid']}'),
+{'studentId': k.id}, SetOptions(merge: true));
+}
+}
+for (final d in del) {
+batch.delete(col.doc(d.id));
+}
+await batch.commit();
+removed += del.length;
+}
+_toast('Merged ${pairs.length + removed} students.');
 } catch (e) {
 _toast('Failed: ${_err(e)}');
 } finally {
@@ -31296,12 +31483,14 @@ const kLate = Color(0xFFF39C12);
 class AttendanceDoc {
 final String id, sectionId, dateKey, subject;
 final Map<String, String> records; // studentId -> present | absent
+final Map<String, String> notes; // studentId -> note written for an absence
 const AttendanceDoc({
 required this.id,
 required this.sectionId,
 required this.dateKey,
 required this.subject,
 required this.records,
+this.notes = const {},
 });
 }
 
@@ -34553,6 +34742,8 @@ State<AttendanceScreen> createState() => _AttendanceScreenState();
 
 class _AttendanceScreenState extends State<AttendanceScreen> {
 final _service = SchoolService();
+late final Stream<Map<String, int>> _countStream =
+_service.watchStudentCounts();
 String? _sectionId;
 // The exam the attendance belongs to (starts on the current exam).
 late String _exam = appSettings.value.currentExam;
@@ -34835,7 +35026,15 @@ flex: 5,
 child: StreamBuilder<List<SectionInfo>>(
 stream: _service.watchSections(),
 builder: (context, snap) {
-final sections = snap.data ?? const <SectionInfo>[];
+final all = snap.data ?? const <SectionInfo>[];
+return StreamBuilder<Map<String, int>>(
+stream: _countStream,
+builder: (context, cs) {
+// a section saved twice (two "1A-A") is shown once: the empty
+// copy is left out when the other one has the students
+final sections = cs.hasData
+? sectionsWithoutEmptyTwins(all, cs.data!)
+    : all;
 final valid = sections.any((s) => s.id == _sectionId);
 return DropdownButtonFormField<String>(
 value: valid ? _sectionId : null,
@@ -34854,6 +35053,8 @@ if (v == null || v == _sectionId) return;
 if (!await _okToLeave() || !mounted) return;
 setState(() => _sectionId = v);
 _load();
+},
+);
 },
 );
 },
@@ -37351,6 +37552,183 @@ Text('Could not save: ${'$e'.replaceFirst('Exception: ', '')}')));
 }
 }
 
+// ---- print / download (what is on the screen, as a PDF) ----
+bool _busy = false;
+// filled while the screen is built: name, role, salary, advances, paid
+List<({String name, String role, double sal, double adv, double paid})>
+_printRows = [];
+
+static String _statusOf(double sal, double due) {
+if (sal <= 0) return 'Set salary';
+if (due > 0.004) return 'Due ${_money(due)}';
+if (due < -0.004) return 'Over by ${_money(-due)}';
+return 'Paid';
+}
+
+Future<Uint8List> _buildPdf() async {
+String c(String t) => t.replaceAll('–', '-').replaceAll('·', '-');
+bool left(String h) => h == 'Name' || h == 'Role';
+final rows = _printRows;
+final tSal = rows.fold<double>(0, (a, r) => a + r.sal);
+final tAdv = rows.fold<double>(0, (a, r) => a + r.adv);
+final tPaid = rows.fold<double>(0, (a, r) => a + r.paid);
+final tDue = tSal - tAdv - tPaid;
+
+pw.Widget cell(String t,
+{bool head = false, bool isLeft = false, bool bold = false}) =>
+pw.Padding(
+padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+child: pw.Text(c(t),
+textAlign: isLeft ? pw.TextAlign.left : pw.TextAlign.center,
+style: pw.TextStyle(
+fontSize: 9.5,
+fontWeight: head || bold
+? pw.FontWeight.bold
+    : pw.FontWeight.normal)),
+);
+
+pw.Widget table(List<String> head, List<List<String>> body,
+List<int> weights,
+{List<String>? total}) =>
+pw.Table(
+border: pw.TableBorder.all(width: 0.5),
+columnWidths: {
+for (var i = 0; i < weights.length; i++)
+i: pw.FlexColumnWidth(weights[i].toDouble()),
+},
+children: [
+pw.TableRow(
+decoration: const pw.BoxDecoration(color: PdfColors.grey300),
+children: [
+for (final h in head) cell(h, head: true, isLeft: left(h)),
+],
+),
+for (final r in body)
+pw.TableRow(children: [
+for (var j = 0; j < r.length; j++)
+cell(r[j], isLeft: left(head[j])),
+]),
+if (total != null)
+pw.TableRow(
+decoration: const pw.BoxDecoration(color: PdfColors.grey200),
+children: [
+for (var j = 0; j < total.length; j++)
+cell(total[j], bold: true, isLeft: left(head[j])),
+],
+),
+],
+);
+
+final head = [
+'#', 'Name', 'Role', 'Salary', 'Advances', 'Paid', 'Remaining',
+'Status'
+];
+final body = [
+for (var i = 0; i < rows.length; i++)
+[
+'${i + 1}',
+rows[i].name,
+rows[i].role,
+_money(rows[i].sal),
+_money(rows[i].adv),
+_money(rows[i].paid),
+_money(rows[i].sal - rows[i].adv - rows[i].paid),
+_statusOf(rows[i].sal, rows[i].sal - rows[i].adv - rows[i].paid),
+],
+];
+
+final doc = pw.Document();
+final logoImg = pdfLogoImage(LogoPlace.sections);
+doc.addPage(pw.MultiPage(
+maxPages: 100000,
+pageTheme: pdfPageTheme(const pw.EdgeInsets.all(36),
+background: pdfWatermark(LogoPlace.sections)),
+footer: (ctx) => pw.Align(
+alignment: pw.Alignment.centerRight,
+child: pw.Text('Page ${ctx.pageNumber} of ${ctx.pagesCount}',
+style: const pw.TextStyle(fontSize: 8)),
+),
+build: (ctx) => [
+if (logoImg != null) pdfLogoBlock(logoImg),
+pw.Text('SALARIES',
+style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 4),
+pw.Text(DateFormat('MMMM yyyy').format(_month),
+style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 2),
+pw.Text(
+'Generated ${DateFormat('MMM d, yyyy HH:mm').format(DateTime.now())}',
+style: const pw.TextStyle(fontSize: 9)),
+pw.SizedBox(height: 14),
+pw.Text('Summary',
+style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 4),
+table(
+['Salaries', 'Advances', 'Paid', 'Remaining'],
+[
+[_money(tSal), _money(tAdv), _money(tPaid), _money(tDue)]
+],
+const [1, 1, 1, 1],
+),
+pw.SizedBox(height: 14),
+pw.Text('Teachers and staff (${rows.length})',
+style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 4),
+if (rows.isEmpty)
+pw.Text('No teachers or staff yet.',
+style: const pw.TextStyle(fontSize: 10))
+else
+table(
+head,
+body,
+const [1, 6, 3, 3, 3, 3, 3, 3],
+total: [
+'',
+'TOTAL',
+'',
+_money(tSal),
+_money(tAdv),
+_money(tPaid),
+_money(tDue),
+'',
+],
+),
+],
+));
+return doc.save();
+}
+
+Future<void> _export(bool print) async {
+final messenger = ScaffoldMessenger.of(context);
+if (_printRows.isEmpty) {
+messenger.showSnackBar(
+const SnackBar(content: Text('There are no salaries to export.')));
+return;
+}
+setState(() => _busy = true);
+try {
+final name = 'Salaries-$_key';
+final bytes = await _buildPdf();
+if (print) {
+if (mounted) setState(() => _busy = false);
+await Printing.layoutPdf(name: name, onLayout: (_) async => bytes);
+} else {
+final path =
+await _downloadInBrowser(bytes, '$name.pdf', 'application/pdf');
+messenger.showSnackBar(SnackBar(
+duration: const Duration(seconds: 6),
+content: Text(path == null && !kIsWeb
+? 'Download cancelled (nothing was saved).'
+    : 'PDF saved${path == null ? ' - check your Downloads folder' : '\nSaved to: $path'}')));
+}
+} catch (e) {
+messenger.showSnackBar(
+SnackBar(content: Text('$e'.replaceFirst('Exception: ', ''))));
+} finally {
+if (mounted) setState(() => _busy = false);
+}
+}
+
 Widget _stat(String label, String value, Color color) => Expanded(
 child: Column(children: [
 Text(value,
@@ -37363,7 +37741,37 @@ Text(label, style: const TextStyle(fontSize: 12, color: Colors.black54)),
 
 @override
 Widget build(BuildContext context) => Scaffold(
-appBar: AppBar(title: const Text('Salaries')),
+appBar: AppBar(
+title: const Text('Salaries'),
+actions: [
+if (_busy)
+const Padding(
+padding: EdgeInsets.symmetric(horizontal: 14),
+child: Center(
+child: SizedBox(
+width: 20,
+height: 20,
+child: CircularProgressIndicator(strokeWidth: 2)),
+),
+)
+else ...[
+_BarAction(
+label: 'Print',
+tooltip: 'Print salaries',
+icon: Icons.print,
+color: const Color(0xFF546E7A),
+onTap: () => _export(true),
+),
+_BarAction(
+label: 'PDF',
+tooltip: 'Save as PDF',
+icon: Icons.picture_as_pdf,
+color: const Color(0xFFC62828),
+onTap: () => _export(false),
+),
+],
+],
+),
 body: Align(
 alignment: Alignment.topCenter,
 child: ConstrainedBox(
@@ -37408,6 +37816,17 @@ for (final t in people) advance[t.id] ?? 0.0
 final tPaid = sum([
 for (final t in people) paid[t.id] ?? 0.0
 ]);
+// keep what is on screen for the print / PDF
+_printRows = [
+for (final t in people)
+(
+name: t.name,
+role: t.role,
+sal: amounts[t.id] ?? 0.0,
+adv: advance[t.id] ?? 0.0,
+paid: paid[t.id] ?? 0.0,
+),
+];
 return ListView(
 padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
 children: [
@@ -38446,6 +38865,22 @@ const _Analysis(this.overall, this.registers, this.dayRows, this.subjectRows,
 this.sectionRows, this.attention, this.insights);
 }
 
+/// One note written for a student (any attendance status).
+class _NoteRow {
+final String studentId, name, section, dateKey, note;
+final Set<String> subjects;
+String? status; // 'present' | 'absent' | null (not marked)
+_NoteRow({
+required this.studentId,
+required this.name,
+required this.section,
+required this.dateKey,
+required this.subjects,
+required this.status,
+required this.note,
+});
+}
+
 /// Plain text version of the report, used for PDF / Word / print.
 class _ExTable {
 final String title;
@@ -38602,13 +39037,34 @@ return DateFormat('MMMM yyyy').format(from);
 /// Sections this person may see (a teacher: the forms they teach).
 Set<String> _allowedIds = {};
 
+/// Sections saved twice with the same name (e.g. two "1A-A") are treated
+/// as ONE in this report: id of a duplicate -> id of the section kept.
+Map<String, String> _alias = {};
+
+String _canonId(String id) => _alias[id] ?? id;
+
+/// One section per label (the first id in alphabetical order is kept).
+List<SectionInfo> _uniqueSections(List<SectionInfo> all) {
+final sorted = [...all]..sort((a, b) => a.id.compareTo(b.id));
+final keep = <String, SectionInfo>{};
+final alias = <String, String>{};
+for (final s in sorted) {
+final k = s.label.trim().toLowerCase();
+final first = keep.putIfAbsent(k, () => s);
+alias[s.id] = first.id;
+}
+_alias = alias;
+final ids = keep.values.map((x) => x.id).toSet();
+return [for (final s in all) if (ids.contains(s.id)) s];
+}
+
 bool _match(AttendanceDoc d) =>
 (!teacherScope.value.restricted ||
 (_allowedIds.contains(d.sectionId) &&
 (d.subject.isEmpty ||
 teacherScope.value.allSections ||
 teacherScope.value.allowsSubject(d.subject)))) &&
-(_section == _all || d.sectionId == _section) &&
+(_section == _all || _canonId(d.sectionId) == _canonId(_section)) &&
 (_subjects.isEmpty ||
 _subjects.contains(d.subject.isEmpty ? _none : d.subject));
 
@@ -38690,7 +39146,9 @@ _subjects
 // ---------------- widgets ----------------
 
 Widget _filters(List<SectionInfo> sections) {
-final validSection = _section == _all || sections.any((s) => s.id == _section);
+final uniq = _uniqueSections(sections);
+final validSection =
+_section == _all || uniq.any((s) => s.id == _canonId(_section));
 return Padding(
 padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
 child: Column(children: [
@@ -38749,7 +39207,7 @@ const SizedBox(height: 10),
 Row(children: [
 Expanded(
 child: DropdownButtonFormField<String>(
-value: validSection ? _section : _all,
+value: validSection ? (_section == _all ? _all : _canonId(_section)) : _all,
 isExpanded: true,
 decoration: const InputDecoration(
 labelText: 'Section',
@@ -38759,7 +39217,7 @@ isDense: true,
 items: [
 const DropdownMenuItem(
 value: _all, child: Text('All sections')),
-for (final s in sections)
+for (final s in uniq)
 DropdownMenuItem(value: s.id, child: Text(s.label)),
 ],
 onChanged: (v) => setState(() => _section = v ?? _all),
@@ -39049,8 +39507,147 @@ content: Text('Could not open the phone dialer')));
 }
 }
 
+/// studentId -> the notes written for his absences in this report (the day
+/// and the subject are added when the report covers more than one).
+Map<String, String> _absenceNotes(_ReportData data) {
+final isDay = _period == _Period.day;
+final docs = data.docs.where(_match).toList()
+..sort((a, b) => a.dateKey.compareTo(b.dateKey));
+final seen = <String, Set<String>>{};
+final out = <String, List<String>>{};
+for (final d in docs) {
+for (final e in d.notes.entries) {
+final note = e.value.trim();
+if (note.isEmpty || d.records[e.key] != 'absent') continue;
+String day = d.dateKey;
+final dt = DateTime.tryParse(d.dateKey);
+if (dt != null) day = DateFormat('MMM d').format(dt);
+final line = [
+if (!isDay) day,
+if (!isDay && d.subject.isNotEmpty) d.subject,
+].join(' · ');
+final text = line.isEmpty ? note : '$line: $note';
+if (seen.putIfAbsent(e.key, () => <String>{}).add(text)) {
+out.putIfAbsent(e.key, () => []).add(text);
+}
+}
+}
+return {for (final e in out.entries) e.key: e.value.join('\n')};
+}
+
+/// EVERY note written in this report, for any student (present, absent or
+/// not marked). A note saved for several subjects at once is shown once.
+/// Sorted by section, student name and date.
+List<_NoteRow> _studentNotes(_ReportData data, List<SectionInfo> sections) {
+final secLabel = {for (final s in sections) s.id: s.label};
+final byKey = <String, _NoteRow>{};
+final docs = data.docs.where(_match).toList()
+..sort((a, b) => a.dateKey.compareTo(b.dateKey));
+for (final d in docs) {
+for (final e in d.notes.entries) {
+final note = e.value.trim();
+final st = data.students[e.key];
+if (note.isEmpty || st == null) continue;
+final status = d.records[e.key];
+final k = '${e.key}|${d.dateKey}|$note';
+final cur = byKey[k];
+if (cur == null) {
+byKey[k] = _NoteRow(
+studentId: e.key,
+name: st.name,
+section: secLabel[st.sectionId] ?? '',
+dateKey: d.dateKey,
+subjects: {if (d.subject.isNotEmpty) d.subject},
+status: status,
+note: note,
+);
+} else {
+if (d.subject.isNotEmpty) cur.subjects.add(d.subject);
+if (status == 'absent') cur.status = 'absent';
+cur.status ??= status;
+}
+}
+}
+final out = byKey.values.toList()
+..sort((a, b) {
+var c = a.section.compareTo(b.section);
+if (c == 0) c = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+if (c == 0) c = a.dateKey.compareTo(b.dateKey);
+return c;
+});
+return out;
+}
+
+static String _noteStatus(String? s) => s == 'absent'
+? 'Absent'
+    : (s == null || s.isEmpty)
+? 'Not marked'
+    : 'Present'; // old "late" marks count as present
+
+String _noteDay(String dateKey) {
+final dt = DateTime.tryParse(dateKey);
+return dt == null ? dateKey : DateFormat('MMM d').format(dt);
+}
+
+/// On-screen card with every note (any status).
+Widget _notesCard(List<_NoteRow> list) {
+return Card(
+margin: EdgeInsets.zero,
+child: Padding(
+padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+Row(children: [
+const Icon(Icons.sticky_note_2_outlined, size: 20),
+const SizedBox(width: 8),
+Text('Student notes (${list.length})',
+style:
+const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+]),
+const SizedBox(height: 2),
+Text('Notes written for students in this period, any status',
+style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600)),
+const SizedBox(height: 4),
+for (final n in list)
+ListTile(
+dense: true,
+contentPadding: EdgeInsets.zero,
+title: Text(n.name,
+maxLines: 1,
+overflow: TextOverflow.ellipsis,
+style: const TextStyle(fontWeight: FontWeight.w600)),
+subtitle: Column(
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+Text(
+[
+n.section,
+_noteDay(n.dateKey),
+if (n.subjects.isNotEmpty) n.subjects.join(', '),
+].where((x) => x.isNotEmpty).join(' · '),
+style: const TextStyle(fontSize: 12.5)),
+Padding(
+padding: const EdgeInsets.only(top: 2),
+child: Text('📝 ${n.note}',
+style: TextStyle(
+fontSize: 12.5,
+fontStyle: FontStyle.italic,
+color: Colors.grey.shade800)),
+),
+]),
+trailing: Text(_noteStatus(n.status),
+style: TextStyle(
+fontSize: 12,
+fontWeight: FontWeight.w600,
+color: n.status == 'absent' ? kRed : Colors.grey.shade700)),
+),
+]),
+),
+);
+}
+
 Widget _attention(List<MapEntry<String, _Tally>> list,
-Map<String, StudentInfo> students, Map<String, String> secLabel) {
+Map<String, StudentInfo> students, Map<String, String> secLabel,
+Map<String, String> notes) {
 final isDay = _period == _Period.day;
 return Card(
 margin: EdgeInsets.zero,
@@ -39090,13 +39687,26 @@ title: Text(students[e.key]!.name,
 maxLines: 1,
 overflow: TextOverflow.ellipsis,
 style: const TextStyle(fontWeight: FontWeight.w600)),
-subtitle: Text(
+subtitle: Column(
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+Text(
 [
 secLabel[students[e.key]!.sectionId] ?? '',
 if (students[e.key]!.phoneText.isNotEmpty)
 '📞 ${students[e.key]!.phoneText}',
 ].join('   '),
 style: const TextStyle(fontSize: 12.5)),
+if ((notes[e.key] ?? '').isNotEmpty)
+Padding(
+padding: const EdgeInsets.only(top: 2),
+child: Text('📝 ${notes[e.key]}',
+style: TextStyle(
+fontSize: 12.5,
+fontStyle: FontStyle.italic,
+color: Colors.grey.shade800)),
+),
+]),
 // tap = open the phone dialer with the number ready to call
 onTap: students[e.key]!.phoneText.isEmpty
 ? null
@@ -39130,7 +39740,7 @@ for (final d in docs) {
 for (final e in d.records.entries) {
 // the By subject table still counts every subject on its own
 bySubject.putIfAbsent(d.subject, _Tally.new).add(e.value);
-final k = '${d.sectionId}|${d.dateKey}|${e.key}';
+final k = '${_canonId(d.sectionId)}|${d.dateKey}|${e.key}';
 final mark = e.value == 'absent' ? 'absent' : 'present';
 if (mark == 'absent' || !dayMark.containsKey(k)) dayMark[k] = mark;
 }
@@ -39171,7 +39781,7 @@ _RepRow(k.isEmpty ? 'Whole day (no subject)' : k, bySubject[k]!),
 ];
 
 final sectionRows = [
-for (final s in sections)
+for (final s in _uniqueSections(sections))
 if (bySection[s.id] != null) _RepRow(s.label, bySection[s.id]!),
 ];
 
@@ -39302,7 +39912,11 @@ _card('By section', Icons.groups, a.sectionRows, grid: true,
 note: 'Attendance rate · red badge = absences'),
 ],
 gap,
-_attention(a.attention, data.students, secLabel),
+_attention(a.attention, data.students, secLabel, _absenceNotes(data)),
+if (_studentNotes(data, sections).isNotEmpty) ...[
+gap,
+_notesCard(_studentNotes(data, sections)),
+],
 ]);
 }
 
@@ -39335,6 +39949,8 @@ const head = ['', 'Present', 'Absent', 'Rate'];
 const w = [4, 2, 2, 2];
 final o = a.overall;
 final secLabel = {for (final s in _secs) s.id: s.label};
+final notes = _absenceNotes(data);
+final allNotes = _studentNotes(data, _secs);
 final isDay = _period == _Period.day;
 final (from, to) = _range;
 final logo = await _loadLogo();
@@ -39377,7 +39993,7 @@ _ExTable(
 isDay
 ? 'Absent students (${a.attention.length})'
     : 'Absent students - total absences each (${a.attention.length})',
-['#', 'Student', 'Section', 'Phone', 'Absent'],
+['#', 'Student', 'Section', 'Phone', 'Absent', 'Note'],
 [
 for (var i = 0; i < a.attention.length; i++)
 [
@@ -39386,9 +40002,28 @@ data.students[a.attention[i].key]!.name,
 secLabel[data.students[a.attention[i].key]!.sectionId] ?? '',
 data.students[a.attention[i].key]!.phoneText,
 '${a.attention[i].value.a}',
+(notes[a.attention[i].key] ?? '').replaceAll('\n', '; '),
 ],
 ],
-const [1, 6, 2, 4, 2],
+const [1, 5, 2, 3, 2, 6],
+),
+if (allNotes.isNotEmpty)
+_ExTable(
+'Student notes (${allNotes.length})',
+['#', 'Student', 'Section', 'Date', 'Subject', 'Status', 'Note'],
+[
+for (var i = 0; i < allNotes.length; i++)
+[
+'${i + 1}',
+allNotes[i].name,
+allNotes[i].section,
+_noteDay(allNotes[i].dateKey),
+allNotes[i].subjects.join(', '),
+_noteStatus(allNotes[i].status),
+allNotes[i].note.replaceAll('\n', '; '),
+],
+],
+const [1, 4, 2, 2, 3, 2, 6],
 ),
 ],
 );
@@ -39412,6 +40047,8 @@ head ? pw.FontWeight.bold : pw.FontWeight.normal)),
 bool isLeft(_ExTable t, int j) =>
 (j == 0 && t.head[0] != '#') ||
 t.head[j] == 'Student' ||
+t.head[j] == 'Note' ||
+t.head[j] == 'Subject' ||
 t.head[j] == 'Section';
 
 // NOT wrapped in a pw.Column: a Column cannot be split across pages, so a
@@ -39534,6 +40171,8 @@ String tc(String t, int w,
 bool isLeft(_ExTable t, int j) =>
 (j == 0 && t.head[0] != '#') ||
 t.head[j] == 'Student' ||
+t.head[j] == 'Note' ||
+t.head[j] == 'Subject' ||
 t.head[j] == 'Section';
 
 String table(_ExTable t) {
@@ -41064,6 +41703,33 @@ phones: _phoneList(d.data()['phones'], d.data()['phone']),
 studentNo: '${d.data()['studentNo'] ?? ''}'.trim(),
 createdAt: (d.data()['createdAt'] as Timestamp?)?.toDate()),
 ];
+// The same student saved twice in the SAME section (e.g. a list that was
+// uploaded twice) is one person: show and count him once (the record with
+// the ID / phone is kept). Use "Merge duplicate students" in Students to
+// remove the extra record for good.
+String norm(String n) {
+final w = n
+    .toLowerCase()
+    .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+    .split(RegExp(r'\s+'))
+    .where((x) => x.isNotEmpty)
+    .toList()
+..sort();
+return w.join(' ');
+}
+
+int rank(StudentInfo x) =>
+(x.studentNo.isNotEmpty ? 4 : 0) +
+(x.accountUid.isNotEmpty ? 2 : 0) +
+(x.phoneText.isNotEmpty ? 1 : 0);
+final best = <String, StudentInfo>{};
+for (final x in l) {
+final k = '${x.sectionId}|${norm(x.name)}';
+final cur = best[k];
+if (cur == null || rank(x) > rank(cur)) best[k] = x;
+}
+final keepIds = {for (final x in best.values) x.id};
+l.removeWhere((x) => !keepIds.contains(x.id));
 l.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 return l;
 });
