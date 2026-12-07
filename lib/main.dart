@@ -3155,6 +3155,7 @@ class _SchoolsDashboardState extends State<_SchoolsDashboard> {
   (x) => x.collected),
   _moneySection(
   'Expenses', Icons.trending_down, kRed, l, (x) => x.spent),
+  _ExamsCard(items: widget.items),
   ];
   return LayoutBuilder(builder: (context, c) {
   final w = c.maxWidth;
@@ -3194,6 +3195,203 @@ class _SchoolsDashboardState extends State<_SchoolsDashboard> {
   );
 }
 
+
+/// The exams of one school: which are on the list and which is active.
+class _SchoolExams {
+  final String id, name, active;
+  final List<String> exams;
+  const _SchoolExams(this.id, this.name, this.active, this.exams);
+}
+
+/// "Results & exams": the active exam of every school. The administrator can
+/// make another exam active; for a school that is not open yet, that school
+/// is opened first and then the normal "make active" steps run (they also
+/// switch the sections and the attendance of that exam).
+class _ExamsCard extends StatefulWidget {
+  final List<SchoolBranch> items;
+  const _ExamsCard({required this.items});
+  @override
+  State<_ExamsCard> createState() => _ExamsCardState();
+}
+
+class _ExamsCardState extends State<_ExamsCard> {
+  late Future<List<_SchoolExams>> _future = _load();
+
+  Future<List<_SchoolExams>> _load() => Future.wait([
+    for (final b in widget.items) _read(b),
+  ]);
+
+  Future<_SchoolExams> _read(SchoolBranch b) async {
+    final db = FirebaseFirestore.instance;
+    final ref = b.id.isEmpty
+        ? db.collection('settings').doc('app')
+        : db.collection('branches').doc(b.id).collection('settings').doc('app');
+    try {
+      final d = await ref.get();
+      final st = AppSettings.fromMap(d.data() ?? <String, dynamic>{});
+      return _SchoolExams(b.id, b.name, st.currentExam, st.examOptions);
+    } catch (_) {
+      return _SchoolExams(b.id, b.name, '', const []);
+    }
+  }
+
+  void _reload() {
+    if (!mounted) return;
+    setState(() => _future = _load());
+  }
+
+  Future<void> _switch(_SchoolExams sc, String exam) async {
+    if (exam == sc.active) return;
+    final messenger = ScaffoldMessenger.of(context);
+    if (activeBranch.value != sc.id) {
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Make "$exam" active in ${sc.name}?'),
+          content: Text(
+              'The app opens ${sc.name} first (everything on screen then '
+                  'shows that school), and then asks you to confirm the '
+                  'exam. You can go back to your school from the schools '
+                  'menu.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Open school and continue')),
+          ],
+        ),
+      );
+      if (go != true || !mounted) return;
+      // wait until the settings of that school have been loaded
+      final before = appSettings.value;
+      final loaded = Completer<void>();
+      void onSettings() {
+        if (!identical(appSettings.value, before) && !loaded.isCompleted) {
+          loaded.complete();
+        }
+      }
+
+      appSettings.addListener(onSettings);
+      try {
+        await switchMyBranch(sc.id);
+        await loaded.future.timeout(const Duration(seconds: 15));
+      } catch (_) {
+        messenger.showSnackBar(SnackBar(
+            content: Text('Could not open ${sc.name}. Try again.')));
+        return;
+      } finally {
+        appSettings.removeListener(onSettings);
+      }
+      // let the school year of that school settle
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      if (!mounted) return;
+    }
+    await switchActiveExam(context, exam);
+    _reload();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const color = Color(0xFFE67E22);
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(children: [
+              const Icon(Icons.emoji_events_outlined, size: 18, color: color),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text('Results & exams',
+                    style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: color)),
+              ),
+              IconButton(
+                tooltip: 'Refresh',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.refresh, size: 18),
+                onPressed: _reload,
+              ),
+            ]),
+            const Divider(height: 10),
+            const Text('Active exam of each school. Tap one to switch it.',
+                style: TextStyle(fontSize: 11.5, color: Colors.black54)),
+            const SizedBox(height: 6),
+            FutureBuilder<List<_SchoolExams>>(
+              future: _future,
+              builder: (ctx, snap) {
+                if (!snap.hasData) {
+                  return const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: LinearProgressIndicator(),
+                  );
+                }
+                final open = activeBranch.value;
+                return Column(children: [
+                  for (final sc in snap.data!)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 3),
+                      child: Row(children: [
+                        Expanded(
+                          child: Text(
+                              sc.id == open ? '${sc.name} (open)' : sc.name,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: sc.id == open
+                                      ? FontWeight.w700
+                                      : FontWeight.w400)),
+                        ),
+                        PopupMenuButton<String>(
+                          tooltip: 'Make another exam active',
+                          enabled: sc.exams.isNotEmpty,
+                          onSelected: (e) => _switch(sc, e),
+                          itemBuilder: (_) => [
+                            for (final e in sc.exams)
+                              CheckedPopupMenuItem<String>(
+                                value: e,
+                                checked: e == sc.active,
+                                child: Text(e),
+                              ),
+                          ],
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: color.withAlpha(28),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: color.withAlpha(90)),
+                            ),
+                            child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(sc.active.isEmpty ? '-' : sc.active,
+                                      style: const TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: color)),
+                                  const Icon(Icons.arrow_drop_down,
+                                      size: 18, color: color),
+                                ]),
+                          ),
+                        ),
+                      ]),
+                    ),
+                ]);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// The statistics of every school on a wide, full screen page.
 class _SchoolsStatsPage extends StatelessWidget {
@@ -45480,7 +45678,7 @@ extra: status(inForm, 'All ${_formName(f)}'),
 // ---- level 2: classes of a form ----
 if (widget.classKey == null) {
 final inForm = sections.where((s) => s.form == widget.form).toList();
-if (inForm.isEmpty) return _hint('No sections in this form yet.\nAdd them in Sections first.');
+if (inForm.isEmpty) return _hint('No students in this form yet.\nResults appear here as soon as classes exist for this exam.');
 final classes = <String, List<SectionInfo>>{};
 for (final s in inForm) {
 (classes[s.classKey] ??= []).add(s);
