@@ -46071,9 +46071,10 @@ fontSize: 13, fontWeight: FontWeight.w700, color: _lockColor(sub))
     : const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
 onChanged: (_) {
 setState(() => _ok = false);
-// auto-save a moment after the last key, no need to leave the box
+// auto-save once typing has paused for a while (so the second digit
+// is not cut off); leaving the box or pressing Enter saves at once
 _typing?.cancel();
-_typing = Timer(const Duration(milliseconds: 300), _saveNow);
+_typing = Timer(const Duration(milliseconds: 1500), _saveNow);
 },
 onSubmitted: (_) {
 _saveNow();
