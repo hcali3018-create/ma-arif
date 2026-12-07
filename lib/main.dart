@@ -128,7 +128,7 @@ class ExamRecord {
 /// Form and subject are NOT stored here: they come from the button.
 class ExamHeading {
   final String examName; // e.g. FINAL EXAM
-  final String academicYear; // e.g. 2025-2026
+  final String academicYear; // e.g. 2026-2027
   final String month; // e.g. June
   final String year; // e.g. 2026
   final String marks; // default marks, e.g. 30
@@ -145,7 +145,7 @@ class ExamHeading {
 
   const ExamHeading({
     this.examName = 'FINAL EXAM',
-    this.academicYear = '2025-2026',
+    this.academicYear = '2026-2027',
     this.month = 'June',
     this.year = '2026',
     this.marks = '30',
@@ -401,7 +401,12 @@ class ZipImportPlan {
 // general settings are shared by all years.
 
 /// '' = the base year (the original collections). Changing it rebuilds the app.
-final ValueNotifier<String> activeYear = ValueNotifier<String>('');
+/// The ONE academic year of this school. Every student, class, exam, result,
+/// attendance record ... lives in this year; there is no year switching.
+const String kSchoolYear = '2026-2027';
+const bool kSchoolYearLocked = true;
+
+final ValueNotifier<String> activeYear = ValueNotifier<String>(kSchoolYear);
 
 /// The year that lives in the original collections, e.g. 2026-2027.
 final ValueNotifier<String> baseYear = ValueNotifier<String>('');
@@ -512,7 +517,7 @@ Future<void> loadYears() async {
     }.toList()
       ..sort((a, b) => b.compareTo(a));
     baseYear.value = base;
-    knownYears.value = list;
+    knownYears.value = [kSchoolYear];
     _globalActiveYear = '${m['active'] ?? ''}'.trim();
     if (activeBranch.value.isEmpty) systemYear.value = _globalActiveYear;
   } catch (_) {
@@ -538,7 +543,7 @@ Future<void> startYearSync() async {
     // a different person signed in: forget the last person's choice
     _yearUid = uid;
     _personalYear = false;
-    activeYear.value = '';
+    activeYear.value = kSchoolYear;
   }
   await loadYears();
   if (newPerson && uid.isNotEmpty) {
@@ -568,7 +573,7 @@ Future<void> startYearSync() async {
           if ('$e'.trim().isNotEmpty) '$e'.trim(),
       }.where((e) => e.isNotEmpty).toList()
         ..sort((a, c) => c.compareTo(a));
-      knownYears.value = l;
+      knownYears.value = [kSchoolYear];
     }
     _globalActiveYear = '${m['active'] ?? ''}'.trim();
     if (activeBranch.value.isEmpty) systemYear.value = _globalActiveYear;
@@ -585,6 +590,7 @@ void _applySystemYear() {
 /// Administrator: change the year for the whole school that is open (the
 /// main school, or one branch - each school has its own school year).
 Future<void> setSchoolYear(String year) async {
+  if (kSchoolYearLocked) return; // one school year only
   if (!isSchoolAdmin) return; // only the administrator
   final y = year.trim();
   final val = y == baseYear.value ? '' : y;
@@ -608,6 +614,7 @@ Future<void> setSchoolYear(String year) async {
 
 /// Everybody else: look at another year on this screen only.
 void switchMyYear(String year) {
+  if (kSchoolYearLocked) return; // one school year only
   if (isSchoolAdmin) return; // the administrator uses setSchoolYear
   final y = year.trim();
   final next = (y == baseYear.value) ? '' : y;
@@ -645,13 +652,15 @@ Future<String> _loadMyYear(String uid) async {
 
 /// Open another academic year: everything on screen reloads from that year.
 void _openYear(String next) {
-  if (next == activeYear.value) return;
+  // the school works in one year only (kSchoolYear), whatever is asked
+  if (activeYear.value == kSchoolYear) return;
   _clearScopeCaches();
-  activeYear.value = next;
+  activeYear.value = kSchoolYear;
 }
 
 /// Adds a new year to the list (and remembers it for everyone).
 Future<void> addYear(String year) async {
+  if (kSchoolYearLocked) return; // one school year only
   if (!isSchoolAdmin) return; // only the administrator
   final y = year.trim();
   if (!validYearName(y)) return;
@@ -1108,6 +1117,7 @@ Widget _emptyYearView(BuildContext context) {
 }
 
 Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
+  if (kSchoolYearLocked) return; // one school year only
   await loadYears();
   if (!context.mounted) return;
   final ctl = TextEditingController();
@@ -9857,7 +9867,7 @@ class _ExamHeadingDialogState extends State<ExamHeadingDialog> {
             Row(children: [
               Expanded(
                   child: _field('Academic year', _academicYear,
-                      hint: '2025-2026')),
+                      hint: '2026-2027')),
               const SizedBox(width: 10),
               Expanded(child: _field('Month', _month, hint: 'June')),
               const SizedBox(width: 10),
@@ -15354,23 +15364,6 @@ class _YearSwitchButtonState extends State<_YearSwitchButton> {
                           fontWeight: activeYear.value.isEmpty
                               ? FontWeight.w500
                               : FontWeight.w800)),
-                InkWell(
-                  borderRadius: BorderRadius.circular(6),
-                  onTap: () => showYearDialog(context, admin: _admin),
-                  child: Padding(
-                    padding:
-                    const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                    child: Row(mainAxisSize: MainAxisSize.min, children: [
-                      Icon(Icons.autorenew, size: 15, color: cs.primary),
-                      const SizedBox(width: 3),
-                      Text('Switch',
-                          style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: cs.primary)),
-                    ]),
-                  ),
-                ),
               ],
             ),
           );
