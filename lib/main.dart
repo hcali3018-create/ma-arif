@@ -43913,6 +43913,64 @@ throw Exception('Saving timed out. Check the internet connection.');
 });
 }
 
+/// Administrator: removes the marks of [students] for [exam]. [subjects]
+/// null = every subject (the whole result is deleted); otherwise only those
+/// subjects are removed and the other marks stay. The twin copy of a student
+/// is cleared too. Returns how many students had something removed.
+Future<int> clearMarks(String exam, List<StudentInfo> students,
+{Set<String>? subjects}) async {
+if (!isSchoolAdmin) throw Exception('Only the administrator can do this');
+final twins = await twinMap();
+final olds = <String, Map<String, dynamic>>{};
+for (final d in (await _col.where('exam', isEqualTo: exam).get()).docs) {
+olds[d.id] = d.data();
+}
+var changedStudents = 0;
+for (var i = 0; i < students.length; i += 150) {
+final batch = _db.batch();
+var ops = 0;
+for (final s in students.skip(i).take(150)) {
+var any = false;
+for (final id in <String>{s.id, if (twins[s.id] != null) twins[s.id]!}) {
+final ref = _col.doc(_id(id, exam));
+final old = olds[ref.id];
+if (old == null) continue;
+final marks = _marksOf(old['marks']);
+if (marks.isEmpty) continue;
+final keep = subjects == null
+? <String, double>{}
+    : {
+for (final e in marks.entries)
+if (!subjects.contains(e.key)) e.key: e.value
+};
+if (keep.length == marks.length) continue; // nothing to remove here
+if (keep.isEmpty) {
+batch.delete(ref);
+} else {
+final a = _authored({
+'studentId': id,
+'sectionId': '${old['sectionId'] ?? s.sectionId}',
+'exam': exam,
+'marks': keep,
+'updatedBy': _uid,
+'updatedAt': FieldValue.serverTimestamp(),
+}, keep, old);
+batch.set(ref, a.data, SetOptions(mergeFields: a.fields));
+}
+ops++;
+any = true;
+}
+if (any) changedStudents++;
+}
+if (ops > 0) {
+await batch.commit().timeout(const Duration(seconds: 30), onTimeout: () {
+throw Exception('Clearing timed out. Check the internet connection.');
+});
+}
+}
+return changedStudents;
+}
+
 /// [raw] keeps the marks of cheated subjects (used when editing, so they
 /// are never lost when saving).
 Future<ResultMarks> get(String studentId, String exam,
@@ -46258,6 +46316,327 @@ _q.dispose();
 super.dispose();
 }
 
+static String _normNm(String n) {
+final w = n
+    .toLowerCase()
+    .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+    .split(RegExp(r'\s+'))
+    .where((x) => x.isNotEmpty)
+    .toList()
+..sort();
+return w.join(' ');
+}
+
+static String _normCls(String c) =>
+c.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+
+/// Administrator: reads marks from an Excel (.xlsx) / CSV file for the exam
+/// on screen. The file looks like the Excel result report: a header row with
+/// "Student name" and / or "ID", optionally "Class", and one column per
+/// subject. A student is found by ID, else by name (and class when the same
+/// name exists twice). Empty cells and "-" are ignored; the marks in the file
+/// replace the stored marks of those subjects only.
+Future<void> _uploadExcel(
+List<StudentInfo> students, Map<String, String> labels) async {
+final messenger = ScaffoldMessenger.of(context);
+final exam = _ResultPrefs.exam;
+try {
+final res = await FilePicker.platform.pickFiles(
+withData: true,
+type: FileType.custom,
+allowedExtensions: ['xlsx', 'csv', 'txt'],
+);
+if (res == null || res.files.isEmpty) return;
+final f = res.files.first;
+final bytes = f.bytes;
+if (bytes == null) throw Exception('Could not read the file.');
+final rows = (f.extension ?? '').toLowerCase() == 'xlsx'
+? SchoolService.parseXlsx(bytes)
+    : SchoolService.parseCsv(utf8.decode(bytes, allowMalformed: true));
+
+String low(String s) => s.trim().toLowerCase();
+final subjects = ExamService.subjects;
+var hRow = -1, iName = -1, iId = -1, iCls = -1;
+final subCol = <String, int>{}; // subject -> column
+for (var r = 0; r < rows.length && r < 40; r++) {
+final h = [for (final c in rows[r]) low(c)];
+int find(List<String> names) => h.indexWhere((c) => names.contains(c));
+final sc = <String, int>{};
+for (final s in subjects) {
+final k = h.indexOf(low(s));
+if (k >= 0) sc[s] = k;
+}
+final n = find(['student name', 'name', 'student', 'full name']);
+final id = find(['id', 'student id', 'studentid', 'student no', 'student number']);
+if (sc.isNotEmpty && (n >= 0 || id >= 0)) {
+hRow = r;
+iName = n;
+iId = id;
+iCls = find(['class', 'section']);
+subCol.addAll(sc);
+break;
+}
+}
+if (hRow < 0) {
+throw Exception('Could not find the header row. It needs a "Student name" '
+'(or "ID") column and one column per subject '
+'(${subjects.join(', ')}).');
+}
+String cell(List<String> r, int i) =>
+(i >= 0 && i < r.length) ? r[i].trim() : '';
+
+final byNo = <String, StudentInfo>{
+for (final s in students)
+if (s.studentNo.isNotEmpty) s.studentNo.toUpperCase(): s
+};
+final byName = <String, List<StudentInfo>>{};
+for (final s in students) {
+byName.putIfAbsent(_normNm(s.name), () => []).add(s);
+}
+
+final updates = <(StudentInfo, Map<String, double>)>[];
+final seen = <String>{};
+final notFound = <String>[];
+var cells = 0, badCells = 0;
+for (final r in rows.skip(hRow + 1)) {
+final nm = cell(r, iName), no = cell(r, iId).toUpperCase();
+if (nm.isEmpty && no.isEmpty) continue;
+final marks = <String, double>{};
+for (final e in subCol.entries) {
+final raw = cell(r, e.value).replaceAll(',', '.');
+if (raw.isEmpty || raw == '-' || raw == '–') continue;
+final v = double.tryParse(raw);
+if (v == null || v < 0) {
+badCells++;
+continue;
+}
+marks[e.key] = v;
+}
+if (marks.isEmpty) continue;
+StudentInfo? st = no.isEmpty ? null : byNo[no];
+if (st == null && nm.isNotEmpty) {
+var c = byName[_normNm(nm)] ?? const <StudentInfo>[];
+if (c.length > 1 && iCls >= 0 && cell(r, iCls).isNotEmpty) {
+final want = _normCls(cell(r, iCls));
+final c2 = [for (final s in c) if (_normCls(labels[s.id] ?? '') == want) s];
+if (c2.isNotEmpty) c = c2;
+}
+if (c.length == 1) st = c.first;
+}
+if (st == null) {
+notFound.add(nm.isNotEmpty ? nm : no);
+continue;
+}
+if (!seen.add(st.id)) continue; // the same student twice in the file
+cells += marks.length;
+updates.add((st, marks));
+}
+if (updates.isEmpty) {
+throw Exception(notFound.isEmpty
+? 'The file has no marks to upload.'
+    : 'No student of this list was found in the file '
+'(${notFound.length} rows did not match).');
+}
+if (!mounted) return;
+final ok = await showDialog<bool>(
+context: context,
+builder: (ctx) => AlertDialog(
+title: Text('Upload results for $exam?'),
+content: SingleChildScrollView(
+child: Column(
+mainAxisSize: MainAxisSize.min,
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+Text('${updates.length} students · $cells marks will be saved.'),
+const SizedBox(height: 6),
+const Text(
+'The marks in the file replace the stored marks of the same '
+'subjects (also subjects marked Complete). Other marks stay.',
+style: TextStyle(fontSize: 12.5, color: Colors.black54)),
+if (badCells > 0)
+Padding(
+padding: const EdgeInsets.only(top: 6),
+child: Text('$badCells cells were not numbers and are skipped.',
+style: const TextStyle(fontSize: 12.5)),
+),
+if (notFound.isNotEmpty)
+Padding(
+padding: const EdgeInsets.only(top: 6),
+child: Text(
+'${notFound.length} rows not found in this list: '
+'${notFound.take(8).join(', ')}${notFound.length > 8 ? ' ...' : ''}',
+style: TextStyle(
+fontSize: 12.5, color: Theme.of(ctx).colorScheme.error)),
+),
+],
+),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx, false),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: () => Navigator.pop(ctx, true),
+child: const Text('Upload')),
+],
+),
+);
+if (ok != true || !mounted) return;
+
+final failed = <String>[];
+var saved = 0;
+final err = await _runYearTask(context, 'Saving results ...', () async {
+final stored = await _service.getAllForExam(exam);
+for (final u in updates) {
+try {
+await _service.adminSaveMarks(
+u.$1,
+exam,
+{...(stored[u.$1.id] ?? const <String, double>{}), ...u.$2},
+SchoolService.formOf(u.$1));
+saved++;
+} catch (e) {
+failed.add('${u.$1.name}: ${'$e'.replaceFirst('Exception: ', '')}');
+}
+}
+});
+messenger.showSnackBar(SnackBar(
+duration: const Duration(seconds: 8),
+content: Text(err ??
+'Results saved for $saved students'
+'${failed.isEmpty ? '' : ' · ${failed.length} not saved (${failed.first})'}.')));
+} catch (e) {
+messenger.showSnackBar(
+SnackBar(content: Text('$e'.replaceFirst('Exception: ', ''))));
+}
+}
+
+/// Administrator: delete the marks of many students at once (all subjects or
+/// only some, for all classes in view or only some).
+Future<void> _clearBulk(
+List<StudentInfo> students, Map<String, String> labels) async {
+final messenger = ScaffoldMessenger.of(context);
+final exam = _ResultPrefs.exam;
+final subjects = ExamService.subjects.toList();
+final classes = <String>{
+for (final s in students) labels[s.id] ?? ''
+}.toList()
+..sort();
+final subSel = <String>{...subjects};
+final clsSel = <String>{...classes};
+final go = await showDialog<bool>(
+context: context,
+builder: (ctx) => StatefulBuilder(
+builder: (ctx, setD) => AlertDialog(
+title: Text('Clear results · $exam'),
+content: SizedBox(
+width: 380,
+child: SingleChildScrollView(
+child: Column(
+mainAxisSize: MainAxisSize.min,
+crossAxisAlignment: CrossAxisAlignment.start,
+children: [
+const Text('Subjects to clear',
+style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+Wrap(spacing: 6, runSpacing: 0, children: [
+for (final s in subjects)
+FilterChip(
+label: Text(s),
+selected: subSel.contains(s),
+onSelected: (v) =>
+setD(() => v ? subSel.add(s) : subSel.remove(s)),
+),
+]),
+Row(children: [
+TextButton(
+onPressed: () => setD(() => subSel.addAll(subjects)),
+child: const Text('All')),
+TextButton(
+onPressed: () => setD(subSel.clear),
+child: const Text('None')),
+]),
+if (classes.length > 1) ...[
+const Text('Classes',
+style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+Wrap(spacing: 6, runSpacing: 0, children: [
+for (final c in classes)
+FilterChip(
+label: Text(c.isEmpty ? '-' : c),
+selected: clsSel.contains(c),
+onSelected: (v) =>
+setD(() => v ? clsSel.add(c) : clsSel.remove(c)),
+),
+]),
+Row(children: [
+TextButton(
+onPressed: () => setD(() => clsSel.addAll(classes)),
+child: const Text('All')),
+TextButton(
+onPressed: () => setD(clsSel.clear),
+child: const Text('None')),
+]),
+],
+const SizedBox(height: 6),
+Text(
+'The marks are deleted for good. This does not change the '
+'cheating list.',
+style: TextStyle(
+fontSize: 12.5, color: Theme.of(ctx).colorScheme.error)),
+],
+),
+),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx, false),
+child: const Text('Cancel')),
+FilledButton(
+style: FilledButton.styleFrom(
+backgroundColor: Theme.of(ctx).colorScheme.error),
+onPressed: subSel.isEmpty || clsSel.isEmpty
+? null
+    : () => Navigator.pop(ctx, true),
+child: const Text('Clear'),
+),
+],
+),
+),
+);
+if (go != true || !mounted) return;
+final targets = [
+for (final s in students)
+if (clsSel.contains(labels[s.id] ?? '')) s
+];
+final allSubs = subSel.length == subjects.length;
+final what = allSubs ? 'ALL marks' : subSel.join(', ');
+final sure = await showDialog<bool>(
+context: context,
+builder: (ctx) => AlertDialog(
+title: const Text('Are you sure?'),
+content: Text('$what of $exam will be deleted for up to '
+'${targets.length} students. This cannot be undone.'),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx, false),
+child: const Text('No')),
+FilledButton(
+style: FilledButton.styleFrom(
+backgroundColor: Theme.of(ctx).colorScheme.error),
+onPressed: () => Navigator.pop(ctx, true),
+child: const Text('Yes, clear')),
+],
+),
+);
+if (sure != true || !mounted) return;
+var n = 0;
+final err = await _runYearTask(context, 'Clearing results ...', () async {
+n = await _service.clearMarks(exam, targets,
+subjects: allSubs ? null : subSel);
+});
+messenger.showSnackBar(SnackBar(
+content: Text(err ?? 'Results cleared for $n students.')));
+}
+
 Widget _content(List<SectionInfo> sections, List<StudentInfo> all,
 Map<String, ResultMarks> results) {
 final secOf = {for (final s in sections) s.id: s};
@@ -46427,6 +46806,31 @@ icon: const Icon(Icons.grid_on, size: 18),
 label: const Text('Enter all'),
 ),
 ]),
+),
+if (isSchoolAdmin)
+Padding(
+padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+child: Align(
+alignment: Alignment.centerLeft,
+child: Wrap(spacing: 8, runSpacing: 4, children: [
+OutlinedButton.icon(
+onPressed: () => _uploadExcel(students,
+{for (final s in students) s.id: secLabel(s)}),
+icon: const Icon(Icons.upload_file, size: 18),
+label: const Text('Upload from Excel'),
+),
+OutlinedButton.icon(
+style: OutlinedButton.styleFrom(
+foregroundColor: Theme.of(context).colorScheme.error),
+onPressed: students.isEmpty
+? null
+    : () => _clearBulk(students,
+{for (final s in students) s.id: secLabel(s)}),
+icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+label: const Text('Clear results (bulk)'),
+),
+]),
+),
 ),
 Padding(
 padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
