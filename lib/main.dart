@@ -2306,6 +2306,24 @@ Future<_SchoolFigures> _figuresOf(SchoolBranch b) async {
   return f;
 }
 
+/// One account in the export of the statistics page.
+class _ExportUser {
+  final String name, role;
+  final bool waiting;
+  final List<String> schools; // school ids ('' = main school)
+  final List<String> row; // name, type, school, phone / email, status
+  const _ExportUser(this.name, this.role, this.waiting, this.schools, this.row);
+}
+
+/// The lists behind the figures of ONE school (for the "Details" export).
+class _SchoolDetails {
+  final String name;
+  final List<List<String>> students = [], teachers = [], staff = [];
+  final List<List<String>> payments = [], expenses = [];
+  double paid = 0, spent = 0;
+  _SchoolDetails(this.name);
+}
+
 /// Totals across every school and the same figures for each school:
 /// students, teachers, other staff (male / female), money collected, expenses.
 class _SchoolsDashboard extends StatefulWidget {
@@ -2323,580 +2341,856 @@ class _SchoolsDashboardState extends State<_SchoolsDashboard> {
   final _usersFilter = ValueNotifier<(String, String, String)>(('all', 'all', ''));
   List<_SchoolFigures>? _figures; // what is on screen now
   String _what = 'all';
+  String _mode = 'both'; // summary | details | both
   bool _busy = false;
 
+  static const _modeItems = <(String, String)>[
+    ('summary', 'Summary'),
+    ('details', 'Details'),
+    ('both', 'Summary + details'),
+  ];
+
+  Widget _pick(String label, String value, List<(String, String)> items,
+  ValueChanged<String> onChanged, double width) =>
+  SizedBox(
+  width: width,
+  child: InputDecorator(
+  decoration: InputDecoration(
+  labelText: label,
+  isDense: true,
+  border: const OutlineInputBorder()),
+  child: DropdownButtonHideUnderline(
+  child: DropdownButton<String>(
+  value: value,
+  isExpanded: true,
+  isDense: true,
+  items: [
+  for (final e in items)
+  DropdownMenuItem(value: e.$1, child: Text(e.$2)),
+  ],
+  onChanged: (v) {
+  if (v != null) onChanged(v);
+  },
+  ),
+  ),
+  ),
+  );
+
   static const _whatItems = <(String, String)>[
-    ('all', 'Everything'),
-    ('students', 'Students'),
-    ('teachers', 'Teachers'),
-    ('staff', 'Other staff'),
-    ('money', 'Money collected'),
-    ('expenses', 'Expenses'),
-    ('users_all', 'Users - all accounts'),
-    ('users_filtered', 'Users - as filtered below'),
+  ('all', 'Everything'),
+  ('students', 'Students'),
+  ('teachers', 'Teachers'),
+  ('staff', 'Other staff'),
+  ('money', 'Money collected'),
+  ('expenses', 'Expenses'),
+  ('users_all', 'Users - all accounts'),
+  ('users_filtered', 'Users - as filtered below'),
   ];
 
   @override
   void dispose() {
-    _usersFilter.dispose();
-    super.dispose();
+  _usersFilter.dispose();
+  super.dispose();
   }
 
   String _kindName(String k) => switch (k) {
-    'all' => 'All',
-    'waiting' => 'Waiting approval',
-    'teacher' => 'Teachers',
-    'student' => 'Students',
-    _ => UserProfile.roleLabel(k),
+  'all' => 'All',
+  'waiting' => 'Waiting approval',
+  'teacher' => 'Teachers',
+  'student' => 'Students',
+  _ => UserProfile.roleLabel(k),
   };
 
-  /// The users as table rows. [filtered] = apply the school / type / search
-  /// that are set in the Users panel.
-  Future<(List<List<String>>, String)> _userRows(bool filtered) async {
-    final branches = knownBranches.value;
-    final snap = await FirebaseFirestore.instance.collection('users').get();
-    final f = filtered ? _usersFilter.value : ('all', 'all', '');
-    final school = f.$1, role = f.$2, q = f.$3;
-    String schoolName(String id) {
-      if (id.isEmpty) return mainSchoolName.value;
-      for (final b in branches) {
-        if (b.id == id) return b.name;
-      }
-      return id;
-    }
+  /// The accounts for the report. [filtered] = apply the school / type /
+  /// search that are set in the Users panel.
+  Future<(List<_ExportUser>, String)> _userRows(bool filtered) async {
+  final branches = knownBranches.value;
+  final snap = await FirebaseFirestore.instance.collection('users').get();
+  final f = filtered ? _usersFilter.value : ('all', 'all', '');
+  final school = f.$1, role = f.$2, q = f.$3;
+  String schoolName(String id) {
+  if (id.isEmpty) return mainSchoolName.value;
+  for (final b in branches) {
+  if (b.id == id) return b.name;
+  }
+  return id;
+  }
 
-    final list = <({String name, List<String> row})>[];
-    for (final d in snap.docs) {
-      final m = d.data();
-      final p = UserProfile.fromDoc(d);
-      final schools = _userBranches(m, branches);
-      if (school != 'all') {
-        if (p.role == 'admin') {
-          if (role != 'admin') continue;
-        } else if (!schools.contains(school)) {
-          continue;
-        }
-      }
-      final kindOk = switch (role) {
-        'all' => true,
-        'waiting' => !p.approved,
-        _ => p.role == role,
-      };
-      if (!kindOk) continue;
-      if (q.isNotEmpty &&
-          !'${p.name} ${p.email} ${p.phone}'.toLowerCase().contains(q)) {
-        continue;
-      }
-      final name = p.name.trim().isNotEmpty
-          ? p.name.trim()
-          : (p.email.trim().isNotEmpty ? p.email.trim() : p.uid);
-      final email = p.email.endsWith('@$kStudentEmailDomain')
-          ? ''
-          : p.email.trim();
-      list.add((
-      name: name,
-      row: [
-        name,
-        UserProfile.roleLabel(p.role) + (p.branchAdmin ? ' (Branch admin)' : ''),
-        p.role == 'admin'
-            ? 'All schools'
-            : schools.map(schoolName).join(', '),
-        [if (p.phone.isNotEmpty) p.phone, if (email.isNotEmpty) email]
-            .join(' / '),
-        p.rejected
-            ? 'Rejected'
-            : !p.approved
-            ? 'Waiting approval'
-            : p.pending
-            ? 'Not signed in yet'
-            : 'Active',
-      ]
-      ));
-    }
-    list.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-    final desc = filtered
-    ? [
-    'School: ${school == 'all' ? 'All schools' : schoolName(school)}',
-    'Type: ${_kindName(role)}',
-    if (q.isNotEmpty) 'Search: "$q"',
-    ].join('  |  ')
-        : 'All accounts';
-    return ([for (final x in list) x.row], desc);
+  final list = <_ExportUser>[];
+  for (final d in snap.docs) {
+  final m = d.data();
+  final p = UserProfile.fromDoc(d);
+  final schools = _userBranches(m, branches);
+  if (school != 'all') {
+  if (p.role == 'admin') {
+  if (role != 'admin') continue;
+  } else if (!schools.contains(school)) {
+  continue;
+  }
+  }
+  final kindOk = switch (role) {
+  'all' => true,
+  'waiting' => !p.approved,
+  _ => p.role == role,
+  };
+  if (!kindOk) continue;
+  if (q.isNotEmpty &&
+  !'${p.name} ${p.email} ${p.phone}'.toLowerCase().contains(q)) {
+  continue;
+  }
+  final name = p.name.trim().isNotEmpty
+  ? p.name.trim()
+      : (p.email.trim().isNotEmpty ? p.email.trim() : p.uid);
+  final email =
+  p.email.endsWith('@$kStudentEmailDomain') ? '' : p.email.trim();
+  list.add(_ExportUser(name, p.role, !p.approved, schools, [
+  name,
+  UserProfile.roleLabel(p.role) +
+  (p.branchAdmin ? ' (Branch admin)' : ''),
+  p.role == 'admin'
+  ? 'All schools'
+      : schools.map(schoolName).join(', '),
+  [if (p.phone.isNotEmpty) p.phone, if (email.isNotEmpty) email]
+      .join(' / '),
+  p.rejected
+  ? 'Rejected'
+      : !p.approved
+  ? 'Waiting approval'
+      : p.pending
+  ? 'Not signed in yet'
+      : 'Active',
+  ]));
+  }
+  list.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+  final desc = filtered
+  ? [
+  'School: ${school == 'all' ? 'All schools' : schoolName(school)}',
+  'Type: ${_kindName(role)}',
+  if (q.isNotEmpty) 'Search: "$q"',
+  ].join('  |  ')
+      : 'All accounts';
+  return (list, desc);
+  }
+
+  /// The lists behind the figures, read from every school.
+  Future<List<_SchoolDetails>> _loadDetails({
+  required bool students,
+  required bool people,
+  required bool payments,
+  required bool expenses,
+  }) async {
+  final db = FirebaseFirestore.instance;
+  String genderText(Object? g) => switch (_genderKey(g)) {
+  'M' => 'Male',
+  'F' => 'Female',
+  _ => '',
+  };
+  Future<QuerySnapshot<Map<String, dynamic>>?> read(
+  bool on, Query<Map<String, dynamic>> Function() q) async {
+  if (!on) return null;
+  try {
+  return await q().get();
+  } catch (_) {
+  return null;
+  }
+  }
+
+  double num0(Object? a) => a is num ? a.toDouble() : 0.0;
+
+  Future<_SchoolDetails> one(SchoolBranch b) async {
+  final d = _SchoolDetails(b.name);
+  final needStu = students || payments;
+  final r = await Future.wait([
+  read(needStu, () => _colOfSchool(b.id, 'sections')),
+  read(needStu, () => _colOfSchool(b.id, 'students')),
+  read(
+  people,
+  () => b.id.isEmpty
+  ? db.collection('teachers')
+      : db.collection('branches').doc(b.id).collection('teachers')),
+  read(payments, () => _colOfSchool(b.id, 'payments')),
+  read(expenses, () => _colOfSchool(b.id, 'expenses')),
+  ]);
+  final classOf = <String, String>{
+  for (final x in r[0]?.docs ?? const [])
+  x.id: SectionInfo.fromDoc(x).label,
+  };
+  final stuName = <String, String>{};
+  final stuClass = <String, String>{};
+  final stuRows = <({String cls, String name, List<String> row})>[];
+  for (final x in r[1]?.docs ?? const []) {
+  final m = x.data();
+  final name = '${m['name'] ?? ''}'.trim();
+  final cls = classOf['${m['sectionId'] ?? ''}'] ?? '';
+  stuName[x.id] = name;
+  stuClass[x.id] = cls;
+  stuRows.add((
+  cls: cls,
+  name: name,
+  row: [
+  name,
+  '${m['studentNo'] ?? ''}'.trim(),
+  cls,
+  genderText(m['gender']),
+  '${m['phone'] ?? ''}'.trim(),
+  ],
+  ));
+  }
+  if (students) {
+  stuRows.sort((a, b) {
+  final c = a.cls.compareTo(b.cls);
+  return c != 0
+  ? c
+      : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+  });
+  d.students.addAll([for (final x in stuRows) x.row]);
+  }
+  final ppl = <({bool staff, String name, List<String> row})>[];
+  for (final x in r[2]?.docs ?? const []) {
+  final m = x.data();
+  final name = '${m['name'] ?? ''}'.trim();
+  ppl.add((
+  staff: '${m['role'] ?? ''}' == 'Staff',
+  name: name,
+  row: [
+  name,
+  '${m['role'] ?? ''}'.trim(),
+  genderText(m['gender']),
+  '${m['phone'] ?? ''}'.trim(),
+  '${m['email'] ?? ''}'.trim(),
+  ],
+  ));
+  }
+  ppl.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+  for (final x in ppl) {
+  (x.staff ? d.staff : d.teachers).add(x.row);
+  }
+  final pay = <({String date, List<String> row})>[];
+  for (final x in r[3]?.docs ?? const []) {
+  final m = x.data();
+  final amt = num0(m['amount']);
+  if (amt <= 0) continue; // opening-balance records carry no money
+  d.paid += amt;
+  final sid = '${m['studentId'] ?? ''}';
+  pay.add((
+  date: '${m['date'] ?? ''}',
+  row: [
+  '${m['date'] ?? ''}',
+  stuName[sid] ?? '(removed student)',
+  classOf['${m['sectionId'] ?? ''}'] ?? stuClass[sid] ?? '',
+  '${m['month'] ?? ''}',
+  '${m['method'] ?? ''}',
+  _money(amt),
+  ],
+  ));
+  }
+  pay.sort((a, b) => a.date.compareTo(b.date));
+  d.payments.addAll([for (final x in pay) x.row]);
+  final exp = <({String date, List<String> row})>[];
+  for (final x in r[4]?.docs ?? const []) {
+  final m = x.data();
+  final amt = num0(m['amount']);
+  d.spent += amt;
+  exp.add((
+  date: '${m['date'] ?? ''}',
+  row: [
+  '${m['date'] ?? ''}',
+  '${m['title'] ?? ''}',
+  '${m['category'] ?? ''}',
+  '${m['method'] ?? ''}',
+  _money(amt),
+  ],
+  ));
+  }
+  exp.sort((a, b) => a.date.compareTo(b.date));
+  d.expenses.addAll([for (final x in exp) x.row]);
+  return d;
+  }
+
+  return Future.wait([for (final b in widget.items) one(b)]);
   }
 
   Future<Uint8List> _buildPdf() async {
-    final l = _figures!;
-    String c(String t) => t.replaceAll('–', '-').replaceAll('·', '-');
-    pw.Widget cell(String t,
-        {bool head = false, bool isLeft = false, bool bold = false}) =>
-        pw.Padding(
-          padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 3.5),
-          child: pw.Text(c(t),
-              textAlign: isLeft ? pw.TextAlign.left : pw.TextAlign.center,
-              style: pw.TextStyle(
-                  fontSize: 9.5,
-                  fontWeight: head || bold
-                      ? pw.FontWeight.bold
-                      : pw.FontWeight.normal)),
-        );
-    // [leftCols] = columns of text (the others are numbers, centred)
-    pw.Widget table(List<String> head, List<List<String>> body,
-        List<int> weights, Set<int> leftCols,
-        {List<String>? total}) =>
-        pw.Table(
-          border: pw.TableBorder.all(width: 0.5),
-          columnWidths: {
-            for (var i = 0; i < weights.length; i++)
-              i: pw.FlexColumnWidth(weights[i].toDouble()),
-          },
-          children: [
-            pw.TableRow(
-              decoration: const pw.BoxDecoration(color: PdfColors.grey300),
-              children: [
-                for (var j = 0; j < head.length; j++)
-                  cell(head[j], head: true, isLeft: leftCols.contains(j)),
-              ],
-            ),
-            for (final r in body)
-              pw.TableRow(children: [
-                for (var j = 0; j < r.length; j++)
-                  cell(r[j], isLeft: leftCols.contains(j)),
-              ]),
-            if (total != null)
-              pw.TableRow(
-                decoration: const pw.BoxDecoration(color: PdfColors.grey200),
-                children: [
-                  for (var j = 0; j < total.length; j++)
-                    cell(total[j], bold: true, isLeft: leftCols.contains(j)),
-                ],
-              ),
-          ],
-        );
-    pw.Widget h2(String t) => pw.Padding(
-      padding: const pw.EdgeInsets.only(top: 14, bottom: 4),
-      child: pw.Text(c(t),
-          style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)),
-    );
+  final l = _figures!;
+  final what = _what, mode = _mode;
+  final wantSum = mode != 'details';
+  final wantDet = mode != 'summary';
+  bool has(String k) => what == 'all' || what == k;
 
-    int sumI(int Function(_SchoolFigures) g) =>
-        l.fold<int>(0, (t, x) => t + g(x));
-    double sumD(double Function(_SchoolFigures) g) =>
-        l.fold<double>(0, (t, x) => t + g(x));
+  String c(String t) => t.replaceAll('–', '-').replaceAll('·', '-');
+  pw.Widget cell(String t,
+  {bool head = false, bool isLeft = false, bool bold = false}) =>
+  pw.Padding(
+  padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 3.5),
+  child: pw.Text(c(t),
+  textAlign: isLeft ? pw.TextAlign.left : pw.TextAlign.center,
+  style: pw.TextStyle(
+  fontSize: 9.5,
+  fontWeight: head || bold
+  ? pw.FontWeight.bold
+      : pw.FontWeight.normal)),
+  );
+  // [leftCols] = columns of text (the others are numbers, centred)
+  pw.Widget table(List<String> head, List<List<String>> body,
+  List<int> weights, Set<int> leftCols,
+  {List<String>? total}) =>
+  pw.Table(
+  border: pw.TableBorder.all(width: 0.5),
+  columnWidths: {
+  for (var i = 0; i < weights.length; i++)
+  i: pw.FlexColumnWidth(weights[i].toDouble()),
+  },
+  children: [
+  pw.TableRow(
+  repeat: true,
+  decoration: const pw.BoxDecoration(color: PdfColors.grey300),
+  children: [
+  for (var j = 0; j < head.length; j++)
+  cell(head[j], head: true, isLeft: leftCols.contains(j)),
+  ],
+  ),
+  for (final r in body)
+  pw.TableRow(children: [
+  for (var j = 0; j < r.length; j++)
+  cell(r[j], isLeft: leftCols.contains(j)),
+  ]),
+  if (total != null)
+  pw.TableRow(
+  decoration: const pw.BoxDecoration(color: PdfColors.grey200),
+  children: [
+  for (var j = 0; j < total.length; j++)
+  cell(total[j], bold: true, isLeft: leftCols.contains(j)),
+  ],
+  ),
+  ],
+  );
 
-    pw.Widget people(String title, int Function(_SchoolFigures) m,
-        int Function(_SchoolFigures) f, int Function(_SchoolFigures) o) {
-      final showOther = sumI(o) > 0;
-      List<String> row(String name, int a, int b, int x) => [
-        name,
-        '$a',
-        '$b',
-        if (showOther) '$x',
-        '${a + b + x}',
-      ];
-      return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-        h2(title),
-        table(
-          ['School', 'Male', 'Female', if (showOther) 'Other', 'Total'],
-          [for (final x in l) row(x.name, m(x), f(x), o(x))],
-          [6, 2, 2, if (showOther) 2, 2],
-          {0},
-          total: row('ALL SCHOOLS', sumI(m), sumI(f), sumI(o)),
-        ),
-      ]);
-    }
+  // NOTE: the tables are added straight to the page (never inside a
+  // Column), so a long table can continue on the next page.
+  final parts = <pw.Widget>[];
+  void h2(String t) => parts.add(pw.Padding(
+  padding: const pw.EdgeInsets.only(top: 16, bottom: 4),
+  child: pw.Text(c(t),
+  style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)),
+  ));
+  void h3(String t) => parts.add(pw.Padding(
+  padding: const pw.EdgeInsets.only(top: 10, bottom: 3),
+  child: pw.Text(c(t),
+  style: pw.TextStyle(fontSize: 10.5, fontWeight: pw.FontWeight.bold)),
+  ));
+  void note(String t) => parts.add(pw.Padding(
+  padding: const pw.EdgeInsets.only(bottom: 3),
+  child: pw.Text(c(t), style: const pw.TextStyle(fontSize: 9)),
+  ));
+  // one list of one school: "#", then the columns of [head]
+  void block(String school, List<String> head, List<List<String>> rows,
+  List<int> w, Set<int> left,
+  {List<String>? total}) {
+  h3('$school (${rows.length})');
+  if (rows.isEmpty) {
+  note('None.');
+  return;
+  }
+  parts.add(table(
+  ['#', ...head],
+  [
+  for (var i = 0; i < rows.length; i++) ['${i + 1}', ...rows[i]]
+  ],
+  [1, ...w],
+  {for (final x in left) x + 1},
+  total: total == null ? null : ['', ...total],
+  ));
+  }
 
-    pw.Widget money(String title, double Function(_SchoolFigures) g) =>
-        pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-          h2(title),
-          table(
-            ['School', 'Amount'],
-            [for (final x in l) [x.name, _money(g(x))]],
-            [6, 3],
-            {0},
-            total: ['ALL SCHOOLS', _money(sumD(g))],
-          ),
-        ]);
+  int sumI(int Function(_SchoolFigures) g) =>
+  l.fold<int>(0, (t, x) => t + g(x));
+  double sumD(double Function(_SchoolFigures) g) =>
+  l.fold<double>(0, (t, x) => t + g(x));
 
-    Future<pw.Widget> usersTable(bool filtered) async {
-      final (rows, desc) = await _userRows(filtered);
-      return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-        h2('Users (${rows.length})'),
-        pw.Text(c(desc), style: const pw.TextStyle(fontSize: 9)),
-        pw.SizedBox(height: 4),
-        if (rows.isEmpty)
-          pw.Text('Nobody found.', style: const pw.TextStyle(fontSize: 10))
-        else
-          table(
-            ['#', 'Name', 'Type', 'School', 'Phone / email', 'Status'],
-            [
-              for (var i = 0; i < rows.length; i++) ['${i + 1}', ...rows[i]]
-            ],
-            [1, 5, 3, 4, 5, 3],
-            {1, 2, 3, 4, 5},
-          ),
-      ]);
-    }
+  void peopleSummary(int Function(_SchoolFigures) m,
+  int Function(_SchoolFigures) f, int Function(_SchoolFigures) o) {
+  final showOther = sumI(o) > 0;
+  List<String> row(String name, int a, int b, int x) => [
+  name,
+  '$a',
+  '$b',
+  if (showOther) '$x',
+  '${a + b + x}',
+  ];
+  parts.add(table(
+  ['School', 'Male', 'Female', if (showOther) 'Other', 'Total'],
+  [for (final x in l) row(x.name, m(x), f(x), o(x))],
+  [6, 2, 2, if (showOther) 2, 2],
+  {0},
+  total: row('ALL SCHOOLS', sumI(m), sumI(f), sumI(o)),
+  ));
+  }
 
-    final what = _what;
-    final parts = <pw.Widget>[];
-    if (what == 'all') {
-      parts.add(h2('Summary'));
-      parts.add(table(
-        ['Students', 'Teachers', 'Other staff', 'Money collected', 'Expenses'],
-        [
-          [
-            '${sumI((x) => x.students)}',
-            '${sumI((x) => x.teachers)}',
-            '${sumI((x) => x.staff)}',
-            _money(sumD((x) => x.collected)),
-            _money(sumD((x) => x.spent)),
-          ]
-        ],
-        [1, 1, 1, 2, 2],
-        {},
-      ));
-    }
-    if (what == 'all' || what == 'students') {
-      parts.add(people('Students', (x) => x.stuM, (x) => x.stuF, (x) => x.stuO));
-    }
-    if (what == 'all' || what == 'teachers') {
-      parts.add(people('Teachers', (x) => x.teaM, (x) => x.teaF, (x) => x.teaO));
-    }
-    if (what == 'all' || what == 'staff') {
-      parts.add(people('Other staff', (x) => x.staM, (x) => x.staF, (x) => x.staO));
-    }
-    if (what == 'all' || what == 'money') {
-      parts.add(money('Money collected', (x) => x.collected));
-    }
-    if (what == 'all' || what == 'expenses') {
-      parts.add(money('Expenses', (x) => x.spent));
-    }
-    if (what == 'all' || what == 'users_all') {
-      parts.add(await usersTable(false));
-    }
-    if (what == 'users_filtered') {
-      parts.add(await usersTable(true));
-    }
+  void moneySummary(double Function(_SchoolFigures) g) =>
+  parts.add(table(
+  ['School', 'Amount'],
+  [for (final x in l) [x.name, _money(g(x))]],
+  [6, 3],
+  {0},
+  total: ['ALL SCHOOLS', _money(sumD(g))],
+  ));
 
-    final title = _whatItems.firstWhere((e) => e.$1 == what).$2;
-    final doc = pw.Document();
-    final logoImg = pdfLogoImage(LogoPlace.sections);
-    doc.addPage(pw.MultiPage(
-      maxPages: 100000,
-      pageTheme: pdfPageTheme(const pw.EdgeInsets.all(36),
-          background: pdfWatermark(LogoPlace.sections)),
-      footer: (ctx) => pw.Align(
-        alignment: pw.Alignment.centerRight,
-        child: pw.Text('Page ${ctx.pageNumber} of ${ctx.pagesCount}',
-            style: const pw.TextStyle(fontSize: 8)),
-      ),
-      build: (ctx) => [
-        if (logoImg != null) pdfLogoBlock(logoImg),
-        pw.Text('STATISTICS OF ALL SCHOOLS',
-            style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
-        pw.SizedBox(height: 4),
-        pw.Text(
-            shownYear.isEmpty ? title : '$title  |  Academic year $shownYear',
-            style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
-        pw.SizedBox(height: 2),
-        pw.Text(
-            'Generated ${DateFormat('MMM d, yyyy HH:mm').format(DateTime.now())}',
-            style: const pw.TextStyle(fontSize: 9)),
-        ...parts,
-      ],
-    ));
-    return doc.save();
+  // the lists behind the figures (only read when "Details" is chosen)
+  final det = wantDet
+  ? await _loadDetails(
+  students: has('students'),
+  people: has('teachers') || has('staff'),
+  payments: has('money'),
+  expenses: has('expenses'),
+  )
+      : const <_SchoolDetails>[];
+
+  if (what == 'all' && wantSum) {
+  h2('Summary');
+  parts.add(table(
+  ['Students', 'Teachers', 'Other staff', 'Money collected', 'Expenses'],
+  [
+  [
+  '${sumI((x) => x.students)}',
+  '${sumI((x) => x.teachers)}',
+  '${sumI((x) => x.staff)}',
+  _money(sumD((x) => x.collected)),
+  _money(sumD((x) => x.spent)),
+  ]
+  ],
+  [1, 1, 1, 2, 2],
+  {},
+  ));
+  }
+
+  if (has('students')) {
+  h2('Students');
+  if (wantSum) peopleSummary((x) => x.stuM, (x) => x.stuF, (x) => x.stuO);
+  if (wantDet) {
+  for (final d in det) {
+  block(d.name, ['Name', 'ID', 'Class', 'Gender', 'Phone'], d.students,
+  [6, 3, 3, 2, 3], {0});
+  }
+  }
+  }
+  for (final k in const ['teachers', 'staff']) {
+  if (!has(k)) continue;
+  final teachers = k == 'teachers';
+  h2(teachers ? 'Teachers' : 'Other staff');
+  if (wantSum) {
+  teachers
+  ? peopleSummary((x) => x.teaM, (x) => x.teaF, (x) => x.teaO)
+      : peopleSummary((x) => x.staM, (x) => x.staF, (x) => x.staO);
+  }
+  if (wantDet) {
+  for (final d in det) {
+  block(d.name, ['Name', 'Role', 'Gender', 'Phone', 'Email'],
+  teachers ? d.teachers : d.staff, [5, 3, 2, 3, 5], {0, 1, 4});
+  }
+  }
+  }
+  if (has('money')) {
+  h2('Money collected');
+  if (wantSum) moneySummary((x) => x.collected);
+  if (wantDet) {
+  for (final d in det) {
+  block(
+  d.name,
+  ['Date', 'Student', 'Class', 'Month', 'Method', 'Amount'],
+  d.payments,
+  [3, 6, 2, 3, 3, 3],
+  {1},
+  total: ['', 'TOTAL', '', '', '', _money(d.paid)]);
+  }
+  }
+  }
+  if (has('expenses')) {
+  h2('Expenses');
+  if (wantSum) moneySummary((x) => x.spent);
+  if (wantDet) {
+  for (final d in det) {
+  block(d.name, ['Date', 'Description', 'Category', 'Method', 'Amount'],
+  d.expenses, [3, 6, 3, 3, 3], {1, 2},
+  total: ['', 'TOTAL', '', '', _money(d.spent)]);
+  }
+  }
+  }
+
+  if (has('users_all') || what == 'users_filtered') {
+  final filtered = what == 'users_filtered';
+  final (users, desc) = await _userRows(filtered);
+  final branches = knownBranches.value;
+  h2('Users (${users.length})');
+  note(desc);
+  if (wantSum) {
+  // how many of each account type
+  const kinds = ['admin', 'teacher', 'affairs', 'finance', 'student'];
+  parts.add(pw.SizedBox(height: 4));
+  parts.add(table(
+  ['Account type', 'People'],
+  [
+  for (final k in kinds)
+  [
+  UserProfile.roleLabel(k),
+  '${users.where((u) => u.role == k).length}'
+  ],
+  ['Waiting approval', '${users.where((u) => u.waiting).length}'],
+  ],
+  [6, 2],
+  {0},
+  total: ['TOTAL', '${users.length}'],
+  ));
+  if (!filtered) {
+  // people per school (administrators work in every school)
+  final ids = ['', for (final b in branches) b.id];
+  String sName(String id) => id.isEmpty
+  ? mainSchoolName.value
+      : branches.firstWhere((b) => b.id == id).name;
+  const cols = ['teacher', 'affairs', 'finance', 'student'];
+  int n(String id, String k) => users
+      .where((u) => u.role == k && u.schools.contains(id))
+      .length;
+  parts.add(pw.SizedBox(height: 8));
+  parts.add(table(
+  ['School', 'Teachers', 'Student affairs', 'Finance', 'Students'],
+  [
+  for (final id in ids)
+  [sName(id), for (final k in cols) '${n(id, k)}'],
+  ],
+  [6, 2, 2, 2, 2],
+  {0},
+  ));
+  note('Administrators work in every school and are not counted '
+  'per school.');
+  }
+  }
+  if (wantDet) {
+  h3('All accounts');
+  if (users.isEmpty) {
+  note('Nobody found.');
+  } else {
+  parts.add(table(
+  ['#', 'Name', 'Type', 'School', 'Phone / email', 'Status'],
+  [
+  for (var i = 0; i < users.length; i++)
+  ['${i + 1}', ...users[i].row]
+  ],
+  [1, 5, 3, 4, 5, 3],
+  {1, 2, 3, 4, 5},
+  ));
+  }
+  }
+  }
+
+  final title = _whatItems.firstWhere((e) => e.$1 == what).$2;
+  final modeText = _modeItems.firstWhere((e) => e.$1 == mode).$2;
+  final doc = pw.Document();
+  final logoImg = pdfLogoImage(LogoPlace.sections);
+  doc.addPage(pw.MultiPage(
+  maxPages: 100000,
+  pageTheme: pdfPageTheme(const pw.EdgeInsets.all(36),
+  background: pdfWatermark(LogoPlace.sections)),
+  footer: (ctx) => pw.Align(
+  alignment: pw.Alignment.centerRight,
+  child: pw.Text('Page ${ctx.pageNumber} of ${ctx.pagesCount}',
+  style: const pw.TextStyle(fontSize: 8)),
+  ),
+  build: (ctx) => [
+  if (logoImg != null) pdfLogoBlock(logoImg),
+  pw.Text('STATISTICS OF ALL SCHOOLS',
+  style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
+  pw.SizedBox(height: 4),
+  pw.Text(
+  '${c(title)}  |  $modeText'
+  '${shownYear.isEmpty ? '' : '  |  Academic year $shownYear'}',
+  style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
+  pw.SizedBox(height: 2),
+  pw.Text(
+  'Generated ${DateFormat('MMM d, yyyy HH:mm').format(DateTime.now())}',
+  style: const pw.TextStyle(fontSize: 9)),
+  ...parts,
+  ],
+  ));
+  return doc.save();
   }
 
   Future<void> _export(bool print) async {
-    final messenger = ScaffoldMessenger.of(context);
-    if (_figures == null) {
-      messenger.showSnackBar(
-          const SnackBar(content: Text('The statistics are still loading.')));
-      return;
-    }
-    setState(() => _busy = true);
-    try {
-      final name = 'Statistics-$_what';
-      final bytes = await _buildPdf();
-      if (print) {
-        if (mounted) setState(() => _busy = false);
-        await Printing.layoutPdf(name: name, onLayout: (_) async => bytes);
-      } else {
-        final path =
-        await _downloadInBrowser(bytes, '$name.pdf', 'application/pdf');
-        messenger.showSnackBar(SnackBar(
-            duration: const Duration(seconds: 6),
-            content: Text(path == null && !kIsWeb
-                ? 'Download cancelled (nothing was saved).'
-                : 'PDF saved${path == null ? ' - check your Downloads folder' : '\nSaved to: $path'}')));
-      }
-    } catch (e) {
-      messenger.showSnackBar(
-          SnackBar(content: Text('$e'.replaceFirst('Exception: ', ''))));
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+  final messenger = ScaffoldMessenger.of(context);
+  if (_figures == null) {
+  messenger.showSnackBar(
+  const SnackBar(content: Text('The statistics are still loading.')));
+  return;
+  }
+  setState(() => _busy = true);
+  try {
+  final name = 'Statistics-$_what-$_mode';
+  final bytes = await _buildPdf();
+  if (print) {
+  if (mounted) setState(() => _busy = false);
+  await Printing.layoutPdf(name: name, onLayout: (_) async => bytes);
+  } else {
+  final path =
+  await _downloadInBrowser(bytes, '$name.pdf', 'application/pdf');
+  messenger.showSnackBar(SnackBar(
+  duration: const Duration(seconds: 6),
+  content: Text(path == null && !kIsWeb
+  ? 'Download cancelled (nothing was saved).'
+      : 'PDF saved${path == null ? ' - check your Downloads folder' : '\nSaved to: $path'}')));
+  }
+  } catch (e) {
+  messenger.showSnackBar(
+  SnackBar(content: Text('$e'.replaceFirst('Exception: ', ''))));
+  } finally {
+  if (mounted) setState(() => _busy = false);
+  }
   }
 
   Future<List<_SchoolFigures>> _load() =>
-      Future.wait([for (final b in widget.items) _figuresOf(b)]);
+  Future.wait([for (final b in widget.items) _figuresOf(b)]);
 
   Widget _num(String t, {bool bold = false, Color? color, double w = 46}) =>
-      SizedBox(
-        width: w,
-        child: Text(t,
-            textAlign: TextAlign.right,
-            style: TextStyle(
-                fontSize: 12.5,
-                fontWeight: bold ? FontWeight.w800 : FontWeight.w500,
-                color: color)),
-      );
+  SizedBox(
+  width: w,
+  child: Text(t,
+  textAlign: TextAlign.right,
+  style: TextStyle(
+  fontSize: 12.5,
+  fontWeight: bold ? FontWeight.w800 : FontWeight.w500,
+  color: color)),
+  );
 
   Widget _label(String t, {bool bold = false}) => Expanded(
-    child: Text(t,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: bold ? FontWeight.w800 : FontWeight.w500)),
+  child: Text(t,
+  overflow: TextOverflow.ellipsis,
+  style: TextStyle(
+  fontSize: 12.5,
+  fontWeight: bold ? FontWeight.w800 : FontWeight.w500)),
   );
 
   Widget _section(String title, IconData icon, Color color, List<Widget> rows) =>
-      Card(
-        margin: EdgeInsets.zero,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              Icon(icon, size: 18, color: color),
-              const SizedBox(width: 8),
-              Text(title,
-                  style: TextStyle(
-                      fontSize: 14, fontWeight: FontWeight.w800, color: color)),
-            ]),
-            const Divider(height: 14),
-            ...rows,
-          ]),
-        ),
-      );
+  Card(
+  margin: EdgeInsets.zero,
+  child: Padding(
+  padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+  Row(children: [
+  Icon(icon, size: 18, color: color),
+  const SizedBox(width: 8),
+  Text(title,
+  style: TextStyle(
+  fontSize: 14, fontWeight: FontWeight.w800, color: color)),
+  ]),
+  const Divider(height: 14),
+  ...rows,
+  ]),
+  ),
+  );
 
   Widget _people(String title, IconData icon, Color color,
-      List<_SchoolFigures> l, int Function(_SchoolFigures) m,
-      int Function(_SchoolFigures) f, int Function(_SchoolFigures) o) {
-    int sum(int Function(_SchoolFigures) g) =>
-        l.fold<int>(0, (t, x) => t + g(x));
-    final tm = sum(m), tf = sum(f), to = sum(o);
-    return _section(title, icon, color, [
-      Row(children: [
-        _label(''),
-        _num('Male', color: Colors.black54),
-        _num('Female', color: Colors.black54),
-        _num('Total', color: Colors.black54),
-      ]),
-      const SizedBox(height: 2),
-      Row(children: [
-        _label('All schools', bold: true),
-        _num('$tm', bold: true),
-        _num('$tf', bold: true),
-        _num('${tm + tf + to}', bold: true, color: color),
-      ]),
-      const Divider(height: 10),
-      for (final x in l)
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 2),
-          child: Row(children: [
-            _label(x.name),
-            _num('${m(x)}'),
-            _num('${f(x)}'),
-            _num('${m(x) + f(x) + o(x)}'),
-          ]),
-        ),
-    ]);
+  List<_SchoolFigures> l, int Function(_SchoolFigures) m,
+  int Function(_SchoolFigures) f, int Function(_SchoolFigures) o) {
+  int sum(int Function(_SchoolFigures) g) =>
+  l.fold<int>(0, (t, x) => t + g(x));
+  final tm = sum(m), tf = sum(f), to = sum(o);
+  return _section(title, icon, color, [
+  Row(children: [
+  _label(''),
+  _num('Male', color: Colors.black54),
+  _num('Female', color: Colors.black54),
+  _num('Total', color: Colors.black54),
+  ]),
+  const SizedBox(height: 2),
+  Row(children: [
+  _label('All schools', bold: true),
+  _num('$tm', bold: true),
+  _num('$tf', bold: true),
+  _num('${tm + tf + to}', bold: true, color: color),
+  ]),
+  const Divider(height: 10),
+  for (final x in l)
+  Padding(
+  padding: const EdgeInsets.symmetric(vertical: 2),
+  child: Row(children: [
+  _label(x.name),
+  _num('${m(x)}'),
+  _num('${f(x)}'),
+  _num('${m(x) + f(x) + o(x)}'),
+  ]),
+  ),
+  ]);
   }
 
   Widget _moneySection(String title, IconData icon, Color color,
-      List<_SchoolFigures> l, double Function(_SchoolFigures) g) {
-    final total = l.fold<double>(0, (t, x) => t + g(x));
-    return _section(title, icon, color, [
-      Row(children: [
-        _label('All schools', bold: true),
-        _num(_money(total), bold: true, color: color, w: 120),
-      ]),
-      const Divider(height: 10),
-      for (final x in l)
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 2),
-          child: Row(children: [
-            _label(x.name),
-            _num(_money(g(x)), w: 120),
-          ]),
-        ),
-    ]);
+  List<_SchoolFigures> l, double Function(_SchoolFigures) g) {
+  final total = l.fold<double>(0, (t, x) => t + g(x));
+  return _section(title, icon, color, [
+  Row(children: [
+  _label('All schools', bold: true),
+  _num(_money(total), bold: true, color: color, w: 120),
+  ]),
+  const Divider(height: 10),
+  for (final x in l)
+  Padding(
+  padding: const EdgeInsets.symmetric(vertical: 2),
+  child: Row(children: [
+  _label(x.name),
+  _num(_money(g(x)), w: 120),
+  ]),
+  ),
+  ]);
   }
 
   @override
   Widget build(BuildContext context) => FutureBuilder<List<_SchoolFigures>>(
-    future: _future,
-    builder: (context, snap) {
-      _figures = snap.data; // what Print / PDF will use
-      final header = Row(children: [
-        Expanded(
-          child: Wrap(
-            spacing: 12,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                  shownYear.isEmpty
-                      ? 'All schools'
-                      : 'Academic year $shownYear',
-                  style: const TextStyle(
-                      fontSize: 14, fontWeight: FontWeight.w800)),
-              SizedBox(
-                width: 230,
-                child: DropdownButtonFormField<String>(
-                  value: _what,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                      labelText: 'Download / print',
-                      isDense: true,
-                      border: OutlineInputBorder()),
-                  items: [
-                    for (final e in _whatItems)
-                      DropdownMenuItem(value: e.$1, child: Text(e.$2)),
-                  ],
-                  onChanged: (v) => setState(() => _what = v ?? 'all'),
-                ),
-              ),
-              if (_busy)
-                const SizedBox(
-                    width: 22,
-                    height: 22,
-                    child: CircularProgressIndicator(strokeWidth: 2))
-              else ...[
-                _BarAction(
-                  label: 'Print',
-                  tooltip: 'Print the chosen part',
-                  icon: Icons.print,
-                  color: const Color(0xFF546E7A),
-                  onTap: snap.hasData ? () => _export(true) : null,
-                ),
-                _BarAction(
-                  label: 'PDF',
-                  tooltip: 'Save the chosen part as PDF',
-                  icon: Icons.picture_as_pdf,
-                  color: const Color(0xFFC62828),
-                  onTap: snap.hasData ? () => _export(false) : null,
-                ),
-              ],
-            ],
-          ),
-        ),
-        IconButton(
-          tooltip: 'Refresh',
-          visualDensity: VisualDensity.compact,
-          icon: const Icon(Icons.refresh, size: 20),
-          onPressed: () => setState(() => _future = _load()),
-        ),
-      ]);
-      if (snap.hasError) {
-        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          header,
-          Text('Could not load the statistics: ${snap.error}',
-              style: const TextStyle(color: kRed)),
-          const SizedBox(height: 8),
-        ]);
-      }
-      if (!snap.hasData) {
-        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          header,
-          const LinearProgressIndicator(),
-          const SizedBox(height: 12),
-        ]);
-      }
-      final l = snap.data!;
-      final failed = [
-        for (final x in l)
-          if (x.failed.isNotEmpty) '${x.name} (${x.failed.join(', ')})'
-      ];
-      double sumD(double Function(_SchoolFigures) g) =>
-          l.fold<double>(0, (t, x) => t + g(x));
-      int sumI(int Function(_SchoolFigures) g) =>
-          l.fold<int>(0, (t, x) => t + g(x));
-      Widget kpi(String label, String value, Color color, IconData icon) =>
-          Card(
-            margin: EdgeInsets.zero,
-            child: SizedBox(
-              width: 170,
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(children: [
-                        Icon(icon, size: 16, color: color),
-                        const SizedBox(width: 6),
-                        Text(label,
-                            style: const TextStyle(
-                                fontSize: 12, color: Colors.black54)),
-                      ]),
-                      const SizedBox(height: 4),
-                      Text(value,
-                          style: TextStyle(
-                              fontSize: 20,
-                              fontWeight: FontWeight.w800,
-                              color: color)),
-                    ]),
-              ),
-            ),
-          );
-      final cards = <Widget>[
-        _people('Students', Icons.school_outlined, kBlue, l, (x) => x.stuM,
-                (x) => x.stuF, (x) => x.stuO),
-        _people('Teachers', Icons.person_outline, const Color(0xFF16A085), l,
-                (x) => x.teaM, (x) => x.teaF, (x) => x.teaO),
-        _people('Other staff', Icons.badge_outlined, const Color(0xFF8E44AD), l,
-                (x) => x.staM, (x) => x.staF, (x) => x.staO),
-        _moneySection('Money collected', Icons.trending_up, kGreen, l,
-                (x) => x.collected),
-        _moneySection(
-            'Expenses', Icons.trending_down, kRed, l, (x) => x.spent),
-      ];
-      return LayoutBuilder(builder: (context, c) {
-        final w = c.maxWidth;
-        final cols = w >= 1100 ? 3 : (w >= 700 ? 2 : 1);
-        const gap = 12.0;
-        final cw = (w - gap * (cols - 1)) / cols;
-        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          header,
-          Wrap(spacing: gap, runSpacing: gap, children: [
-            kpi('Students', '${sumI((x) => x.students)}', kBlue,
-                Icons.school_outlined),
-            kpi('Teachers', '${sumI((x) => x.teachers)}',
-                const Color(0xFF16A085), Icons.person_outline),
-            kpi('Other staff', '${sumI((x) => x.staff)}',
-                const Color(0xFF8E44AD), Icons.badge_outlined),
-            kpi('Money collected', _money(sumD((x) => x.collected)), kGreen,
-                Icons.trending_up),
-            kpi('Expenses', _money(sumD((x) => x.spent)), kRed,
-                Icons.trending_down),
-          ]),
-          const SizedBox(height: gap),
-          Wrap(spacing: gap, runSpacing: gap, children: [
-            for (final cd in cards) SizedBox(width: cw, child: cd),
-          ]),
-          const SizedBox(height: gap),
-          _UsersExplorer(filter: _usersFilter),
-          if (failed.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: Text('Could not read: ${failed.join('; ')}',
-                  style: const TextStyle(fontSize: 12, color: kRed)),
-            ),
-          const SizedBox(height: 16),
-        ]);
-      });
-    },
+  future: _future,
+  builder: (context, snap) {
+  _figures = snap.data; // what Print / PDF will use
+  final header = Row(children: [
+  Expanded(
+  child: Wrap(
+  spacing: 12,
+  runSpacing: 6,
+  crossAxisAlignment: WrapCrossAlignment.center,
+  children: [
+  Text(
+  shownYear.isEmpty
+  ? 'All schools'
+      : 'Academic year $shownYear',
+  style: const TextStyle(
+  fontSize: 14, fontWeight: FontWeight.w800)),
+  _pick('What', _what, _whatItems,
+  (v) => setState(() => _what = v), 220),
+  _pick('Content', _mode, _modeItems,
+  (v) => setState(() => _mode = v), 190),
+  if (_busy)
+  const SizedBox(
+  width: 22,
+  height: 22,
+  child: CircularProgressIndicator(strokeWidth: 2))
+  else ...[
+  _BarAction(
+  label: 'Print',
+  tooltip: 'Print the chosen part',
+  icon: Icons.print,
+  color: const Color(0xFF546E7A),
+  onTap: snap.hasData ? () => _export(true) : null,
+  ),
+  _BarAction(
+  label: 'PDF',
+  tooltip: 'Save the chosen part as PDF',
+  icon: Icons.picture_as_pdf,
+  color: const Color(0xFFC62828),
+  onTap: snap.hasData ? () => _export(false) : null,
+  ),
+  ],
+  ],
+  ),
+  ),
+  IconButton(
+  tooltip: 'Refresh',
+  visualDensity: VisualDensity.compact,
+  icon: const Icon(Icons.refresh, size: 20),
+  onPressed: () => setState(() => _future = _load()),
+  ),
+  ]);
+  if (snap.hasError) {
+  return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+  header,
+  Text('Could not load the statistics: ${snap.error}',
+  style: const TextStyle(color: kRed)),
+  const SizedBox(height: 8),
+  ]);
+  }
+  if (!snap.hasData) {
+  return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+  header,
+  const LinearProgressIndicator(),
+  const SizedBox(height: 12),
+  ]);
+  }
+  final l = snap.data!;
+  final failed = [
+  for (final x in l)
+  if (x.failed.isNotEmpty) '${x.name} (${x.failed.join(', ')})'
+  ];
+  double sumD(double Function(_SchoolFigures) g) =>
+  l.fold<double>(0, (t, x) => t + g(x));
+  int sumI(int Function(_SchoolFigures) g) =>
+  l.fold<int>(0, (t, x) => t + g(x));
+  Widget kpi(String label, String value, Color color, IconData icon) =>
+  Card(
+  margin: EdgeInsets.zero,
+  child: SizedBox(
+  width: 170,
+  child: Padding(
+  padding: const EdgeInsets.all(12),
+  child: Column(
+  crossAxisAlignment: CrossAxisAlignment.start,
+  children: [
+  Row(children: [
+  Icon(icon, size: 16, color: color),
+  const SizedBox(width: 6),
+  Text(label,
+  style: const TextStyle(
+  fontSize: 12, color: Colors.black54)),
+  ]),
+  const SizedBox(height: 4),
+  Text(value,
+  style: TextStyle(
+  fontSize: 20,
+  fontWeight: FontWeight.w800,
+  color: color)),
+  ]),
+  ),
+  ),
+  );
+  final cards = <Widget>[
+  _people('Students', Icons.school_outlined, kBlue, l, (x) => x.stuM,
+  (x) => x.stuF, (x) => x.stuO),
+  _people('Teachers', Icons.person_outline, const Color(0xFF16A085), l,
+  (x) => x.teaM, (x) => x.teaF, (x) => x.teaO),
+  _people('Other staff', Icons.badge_outlined, const Color(0xFF8E44AD), l,
+  (x) => x.staM, (x) => x.staF, (x) => x.staO),
+  _moneySection('Money collected', Icons.trending_up, kGreen, l,
+  (x) => x.collected),
+  _moneySection(
+  'Expenses', Icons.trending_down, kRed, l, (x) => x.spent),
+  ];
+  return LayoutBuilder(builder: (context, c) {
+  final w = c.maxWidth;
+  final cols = w >= 1100 ? 3 : (w >= 700 ? 2 : 1);
+  const gap = 12.0;
+  final cw = (w - gap * (cols - 1)) / cols;
+  return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+  header,
+  Wrap(spacing: gap, runSpacing: gap, children: [
+  kpi('Students', '${sumI((x) => x.students)}', kBlue,
+  Icons.school_outlined),
+  kpi('Teachers', '${sumI((x) => x.teachers)}',
+  const Color(0xFF16A085), Icons.person_outline),
+  kpi('Other staff', '${sumI((x) => x.staff)}',
+  const Color(0xFF8E44AD), Icons.badge_outlined),
+  kpi('Money collected', _money(sumD((x) => x.collected)), kGreen,
+  Icons.trending_up),
+  kpi('Expenses', _money(sumD((x) => x.spent)), kRed,
+  Icons.trending_down),
+  ]),
+  const SizedBox(height: gap),
+  Wrap(spacing: gap, runSpacing: gap, children: [
+  for (final cd in cards) SizedBox(width: cw, child: cd),
+  ]),
+  const SizedBox(height: gap),
+  _UsersExplorer(filter: _usersFilter),
+  if (failed.isNotEmpty)
+  Padding(
+  padding: const EdgeInsets.only(top: 10),
+  child: Text('Could not read: ${failed.join('; ')}',
+  style: const TextStyle(fontSize: 12, color: kRed)),
+  ),
+  const SizedBox(height: 16),
+  ]);
+  });
+  },
   );
 }
 
