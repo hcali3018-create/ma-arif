@@ -2518,6 +2518,8 @@ class _SchoolsDashboardState extends State<_SchoolsDashboard> {
           Wrap(spacing: gap, runSpacing: gap, children: [
             for (final cd in cards) SizedBox(width: cw, child: cd),
           ]),
+          const SizedBox(height: gap),
+          const _UsersExplorer(),
           if (failed.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 10),
@@ -2720,6 +2722,521 @@ class _SchoolUsersDialogState extends State<_SchoolUsersDialog> {
                 ),
               ),
             ]);
+          },
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close')),
+      ],
+    );
+  }
+}
+
+/// Every account of the system on the statistics page: filter by school and
+/// by account type, search by name, and tap a person to manage them.
+class _UsersExplorer extends StatefulWidget {
+  const _UsersExplorer();
+  @override
+  State<_UsersExplorer> createState() => _UsersExplorerState();
+}
+
+class _UsersExplorerState extends State<_UsersExplorer> {
+  String _school = 'all'; // 'all' | '' (main school) | a school id
+  String _role = 'all'; // all | admin | teacher | affairs | finance | student | waiting
+  String _q = '';
+
+  static const _kinds = <(String, String)>[
+    ('all', 'All'),
+    ('admin', 'Admin'),
+    ('teacher', 'Teachers'),
+    ('affairs', 'Student affairs'),
+    ('finance', 'Finance'),
+    ('student', 'Students'),
+    ('waiting', 'Waiting approval'),
+  ];
+
+  String _schoolName(String id, List<SchoolBranch> branches) {
+    if (id.isEmpty) return mainSchoolName.value;
+    for (final b in branches) {
+      if (b.id == id) return b.name;
+    }
+    return id;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+        child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          stream: FirebaseFirestore.instance.collection('users').snapshots(),
+          builder: (ctx, snap) {
+            final branches = knownBranches.value;
+            final head = Row(children: [
+              Icon(Icons.groups_2_outlined, size: 18, color: cs.primary),
+              const SizedBox(width: 8),
+              Text('Users',
+                  style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      color: cs.primary)),
+            ]);
+            if (snap.hasError) {
+              return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    head,
+                    const Divider(height: 14),
+                    Text('The users could not be loaded: ${snap.error}',
+                        style: const TextStyle(color: kRed)),
+                  ]);
+            }
+            if (!snap.hasData) {
+              return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    head,
+                    const Divider(height: 14),
+                    const LinearProgressIndicator(),
+                  ]);
+            }
+            final rows = <({
+            String uid,
+            Map<String, dynamic> m,
+            UserProfile p,
+            List<String> schools
+            })>[];
+            for (final d in snap.data!.docs) {
+              final m = d.data();
+              final p = UserProfile.fromDoc(d);
+              rows.add((
+              uid: d.id,
+              m: m,
+              p: p,
+              schools: _userBranches(m, branches),
+              ));
+            }
+            String nameOf(UserProfile p) => p.name.trim().isNotEmpty
+                ? p.name.trim()
+                : (p.email.trim().isNotEmpty ? p.email.trim() : p.uid);
+            rows.sort((a, b) => nameOf(a.p)
+                .toLowerCase()
+                .compareTo(nameOf(b.p).toLowerCase()));
+
+            // 1) the school filter
+            // (administrators work in every school: listed under "Admin")
+            final inSchool = rows.where((r) {
+              if (_school == 'all') return true;
+              if (r.p.role == 'admin') return _role == 'admin';
+              return r.schools.contains(_school);
+            }).toList();
+
+            bool isKind(UserProfile p, String k) => switch (k) {
+              'all' => true,
+              'waiting' => !p.approved,
+              _ => p.role == k,
+            };
+            final counts = {
+              for (final k in _kinds)
+                k.$1: inSchool.where((r) => isKind(r.p, k.$1)).length,
+            };
+
+            // 2) the account type + the search
+            final shown = inSchool.where((r) {
+              if (!isKind(r.p, _role)) return false;
+              if (_q.isEmpty) return true;
+              final t =
+              '${r.p.name} ${r.p.email} ${r.p.phone}'.toLowerCase();
+              return t.contains(_q);
+            }).toList();
+
+            final me = FirebaseAuth.instance.currentUser?.uid;
+            final listH = (shown.length * 64.0).clamp(90.0, 480.0);
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                head,
+                const Divider(height: 14),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    SizedBox(
+                      width: 240,
+                      child: DropdownButtonFormField<String>(
+                        value: _school,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                            labelText: 'School',
+                            isDense: true,
+                            border: OutlineInputBorder()),
+                        items: [
+                          const DropdownMenuItem(
+                              value: 'all', child: Text('All schools')),
+                          DropdownMenuItem(
+                              value: '',
+                              child: Text(mainSchoolName.value,
+                                  overflow: TextOverflow.ellipsis)),
+                          for (final b in branches)
+                            DropdownMenuItem(
+                                value: b.id,
+                                child: Text(b.name,
+                                    overflow: TextOverflow.ellipsis)),
+                        ],
+                        onChanged: (v) =>
+                            setState(() => _school = v ?? 'all'),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 280,
+                      child: TextField(
+                        decoration: const InputDecoration(
+                            hintText: 'Search name, email or phone',
+                            prefixIcon: Icon(Icons.search),
+                            isDense: true,
+                            border: OutlineInputBorder()),
+                        onChanged: (v) =>
+                            setState(() => _q = v.trim().toLowerCase()),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(spacing: 8, runSpacing: 6, children: [
+                  for (final k in _kinds)
+                    ChoiceChip(
+                      label: Text('${k.$2} ${counts[k.$1]}'),
+                      selected: _role == k.$1,
+                      onSelected: (_) => setState(() => _role = k.$1),
+                    ),
+                ]),
+                const SizedBox(height: 8),
+                if (shown.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 24),
+                    child: Center(child: Text('Nobody found.')),
+                  )
+                else
+                  SizedBox(
+                    height: listH,
+                    child: ListView.separated(
+                      itemCount: shown.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (ctx, i) {
+                        final r = shown[i];
+                        final p = r.p;
+                        final isMe = r.uid == me;
+                        final title = nameOf(p);
+                        final shownEmail =
+                        p.email.endsWith('@$kStudentEmailDomain')
+                            ? ''
+                            : p.email.trim();
+                        final where = p.role == 'admin'
+                            ? 'All schools'
+                            : r.schools
+                            .map((id) => _schoolName(id, branches))
+                            .join(', ');
+                        final status = p.rejected
+                            ? 'Rejected'
+                            : !p.approved
+                            ? 'Waiting approval'
+                            : p.pending
+                            ? 'Not signed in yet'
+                            : '';
+                        return ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: UserAvatar(uid: p.uid, name: title),
+                          title: Text(isMe ? '$title (you)' : title,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w600)),
+                          subtitle: Text(
+                              [
+                                UserProfile.roleLabel(p.role),
+                                if (p.branchAdmin) 'Branch admin',
+                                where,
+                                if (p.role == 'student' &&
+                                    p.phone.isNotEmpty)
+                                  p.phone
+                                else if (shownEmail.isNotEmpty &&
+                                    shownEmail != title)
+                                  shownEmail,
+                              ].join(' · '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis),
+                          trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (status.isNotEmpty)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFFFF4E5),
+                                      borderRadius:
+                                      BorderRadius.circular(10),
+                                    ),
+                                    child: Text(status,
+                                        style: const TextStyle(
+                                            fontSize: 11,
+                                            color: Color(0xFFB26A00),
+                                            fontWeight: FontWeight.w600)),
+                                  ),
+                                const SizedBox(width: 4),
+                                const Icon(Icons.chevron_right, size: 20),
+                              ]),
+                          onTap: () => showDialog<void>(
+                            context: context,
+                            builder: (_) => _UserManageDialog(uid: r.uid),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// One person: change the account type or school, approve / reject, change
+/// the login or password, edit the teacher details, or delete the account.
+class _UserManageDialog extends StatelessWidget {
+  final String uid;
+  const _UserManageDialog({required this.uid});
+
+  static void _toast(BuildContext c, String t) =>
+      ScaffoldMessenger.maybeOf(c)?.showSnackBar(SnackBar(content: Text(t)));
+
+  @override
+  Widget build(BuildContext context) {
+    final users = FirebaseFirestore.instance.collection('users');
+    final me = FirebaseAuth.instance.currentUser?.uid;
+    return AlertDialog(
+      title: const Text('Manage user'),
+      content: SizedBox(
+        width: 460,
+        child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+          stream: users.doc(uid).snapshots(),
+          builder: (ctx, snap) {
+            if (snap.hasError) {
+              return Text('Could not load this user: ${snap.error}');
+            }
+            if (!snap.hasData) {
+              return const SizedBox(
+                  height: 120,
+                  child: Center(child: CircularProgressIndicator()));
+            }
+            final doc = snap.data!;
+            if (!doc.exists) {
+              return const Text('This user no longer exists.');
+            }
+            final m = doc.data() ?? <String, dynamic>{};
+            final u = UserProfile.fromDoc(doc);
+            final isMe = uid == me;
+            final title = u.name.trim().isNotEmpty
+                ? u.name.trim()
+                : (u.email.trim().isNotEmpty ? u.email.trim() : uid);
+            final shownEmail = u.email.endsWith('@$kStudentEmailDomain')
+                ? ''
+                : u.email.trim();
+            return StreamBuilder<List<TeacherInfo>>(
+              stream: TeacherService().watch(),
+              builder: (ctx, ts) {
+                TeacherInfo? rec;
+                final mail = u.email.trim().toLowerCase();
+                for (final x in ts.data ?? const <TeacherInfo>[]) {
+                  if (x.id == uid ||
+                      (mail.isNotEmpty &&
+                          x.email.trim().toLowerCase() == mail)) {
+                    rec = x;
+                    break;
+                  }
+                }
+                final r = rec;
+                return SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(children: [
+                        UserAvatar(uid: uid, name: title),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(isMe ? '$title (you)' : title,
+                                    style: const TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w700)),
+                                if (shownEmail.isNotEmpty)
+                                  Text(shownEmail,
+                                      style: const TextStyle(
+                                          fontSize: 12.5,
+                                          color: Colors.black54)),
+                                if (u.phone.isNotEmpty)
+                                  Text(
+                                      u.role == 'student'
+                                          ? 'Username & password: ${u.phone}'
+                                          : u.phone,
+                                      style: const TextStyle(
+                                          fontSize: 12.5,
+                                          color: Colors.black54)),
+                              ]),
+                        ),
+                      ]),
+                      if (isMe)
+                        const Padding(
+                          padding: EdgeInsets.only(top: 10),
+                          child: Text(
+                              'This is your own account, so it cannot be '
+                                  'changed here (you cannot lock yourself out).',
+                              style: TextStyle(
+                                  fontSize: 12, color: Colors.black54)),
+                        ),
+                      const SizedBox(height: 14),
+                      DropdownButtonFormField<String>(
+                        value: u.role,
+                        decoration: const InputDecoration(
+                            labelText: 'Account type',
+                            border: OutlineInputBorder(),
+                            isDense: true),
+                        items: [
+                          for (final x in UserProfile.roles)
+                            DropdownMenuItem(
+                                value: x,
+                                child: Text(UserProfile.roleLabel(x))),
+                        ],
+                        onChanged: isMe
+                            ? null
+                            : (v) {
+                          if (v == null || v == u.role) return;
+                          _PermissionsCardState._run(
+                              context,
+                                  () => users.doc(uid).set({
+                                ..._PermissionsCardState._base(u),
+                                'role': v
+                              }, SetOptions(merge: true)));
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      if (u.role == 'admin')
+                        const Text('Administrators work in every school.',
+                            style: TextStyle(
+                                fontSize: 12.5, color: Colors.black54))
+                      else
+                        Row(children: [
+                          const Text('School: ',
+                              style: TextStyle(fontSize: 13)),
+                          Expanded(
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: _userSchoolsButton(context, uid, m,
+                                  knownBranches.value),
+                            ),
+                          ),
+                        ]),
+                      if (!u.approved) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                            u.rejected
+                                ? 'This sign up was rejected.'
+                                : 'This account is waiting for approval.',
+                            style: const TextStyle(
+                                fontSize: 12.5, color: Color(0xFFB26A00))),
+                        const SizedBox(height: 6),
+                        Wrap(spacing: 8, runSpacing: 8, children: [
+                          FilledButton.icon(
+                            icon: const Icon(Icons.check, size: 18),
+                            label: const Text('Approve'),
+                            onPressed: () => _PermissionsCardState._run(
+                                context,
+                                    () => users.doc(uid).update({
+                                  'approved': true,
+                                  'rejected': FieldValue.delete()
+                                })),
+                          ),
+                          if (!u.rejected && !isMe)
+                            OutlinedButton.icon(
+                              icon: const Icon(Icons.block, size: 18),
+                              label: const Text('Reject'),
+                              onPressed: () => _PermissionsCardState._run(
+                                  context,
+                                      () => users
+                                      .doc(uid)
+                                      .update({'rejected': true})),
+                            ),
+                        ]),
+                      ],
+                      const SizedBox(height: 14),
+                      Wrap(spacing: 8, runSpacing: 8, children: [
+                        if (!isMe)
+                          OutlinedButton.icon(
+                            icon: const Icon(Icons.manage_accounts, size: 18),
+                            label: const Text('Change login / password'),
+                            onPressed: () =>
+                                _PermissionsCardState._changeLogin(
+                                    context, u),
+                          ),
+                        if (!isMe)
+                          OutlinedButton.icon(
+                            icon: const Icon(Icons.lock_reset, size: 18),
+                            label: const Text('Change password only'),
+                            onPressed: () =>
+                                _PermissionsCardState._resetPassword(
+                                    context, u),
+                          ),
+                        if (u.role != 'student')
+                          OutlinedButton.icon(
+                            icon: const Icon(Icons.edit_outlined, size: 18),
+                            label: Text(r == null
+                                ? 'Set role, subjects and forms'
+                                : 'Edit role, subjects and forms'),
+                            onPressed: () => editTeacherDialog(context,
+                                t: r,
+                                presetName: u.name,
+                                presetEmail: u.email,
+                                newId: uid),
+                          ),
+                      ]),
+                      if (!isMe) ...[
+                        const Divider(height: 28),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: TextButton.icon(
+                            icon: const Icon(Icons.delete_outline,
+                                size: 18, color: Colors.red),
+                            label: const Text('Delete user',
+                                style: TextStyle(color: Colors.red)),
+                            onPressed: () async {
+                              await _PermissionsCardState._deleteUser(
+                                  context, u, r);
+                              // close this window once the user is gone
+                              try {
+                                final still = await users.doc(uid).get();
+                                if (!still.exists && context.mounted) {
+                                  Navigator.pop(context);
+                                }
+                              } catch (_) {}
+                            },
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              },
+            );
           },
         ),
       ),
@@ -46011,6 +46528,23 @@ v < minMarkOf(widget.exam, f) ||
 v > maxMarkOf(widget.exam, f);
 }
 
+/// How long to wait after the last key before saving.
+/// - "12": no digit can be added without passing the top mark -> quick
+/// - "1" (could become 10-19, or 100): wait for the next digit
+/// - "1." (decimal point just typed): wait for the decimals
+Duration _saveDelay(String sub) {
+const quick = Duration(milliseconds: 300);
+const slow = Duration(milliseconds: 1800);
+final t = _c[sub]!.text.trim();
+if (t.isEmpty || _isAbsentText(t) || t.endsWith('.')) return slow;
+final v = double.tryParse(t);
+if (v == null) return slow;
+if (t.contains('.')) return quick; // decimals are typed last
+final max = maxMarkOf(widget.exam, SchoolService.formOf(widget.student));
+// one more digit would be over the top mark -> the mark is complete
+return v * 10 > max ? quick : slow;
+}
+
 Future<void> _run() async {
 final typed = <String, double>{};
 for (final sub in widget.subjects) {
@@ -46071,10 +46605,10 @@ fontSize: 13, fontWeight: FontWeight.w700, color: _lockColor(sub))
     : const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
 onChanged: (_) {
 setState(() => _ok = false);
-// auto-save once typing has paused for a while (so the second digit
-// is not cut off); leaving the box or pressing Enter saves at once
+// a finished mark saves almost at once, a mark that may still get
+// another digit waits; leaving the box or Enter saves immediately
 _typing?.cancel();
-_typing = Timer(const Duration(milliseconds: 1500), _saveNow);
+_typing = Timer(_saveDelay(sub), _saveNow);
 },
 onSubmitted: (_) {
 _saveNow();
@@ -48175,7 +48709,7 @@ if (x == p ? on : selected.contains(x)) x
 /// Removes the user from the list (and the Teachers list). The login
 /// account itself stays in Firebase Authentication; if the person signs in
 /// again they come back as unapproved and need a new approval.
-Future<void> _deleteUser(
+static Future<void> _deleteUser(
 BuildContext context, UserProfile u, TeacherInfo? rec) async {
 final who = u.name.isEmpty ? (u.email.isEmpty ? u.uid : u.email) : u.name;
 final ok = await showDialog<bool>(
@@ -48215,7 +48749,7 @@ if (context.mounted) _toast(context, '$who was deleted.');
 });
 }
 
-Future<void> _run(BuildContext c, Future<void> Function() f) async {
+static Future<void> _run(BuildContext c, Future<void> Function() f) async {
 try {
 await f();
 } catch (e) {
@@ -48225,7 +48759,7 @@ if (c.mounted) _toast(c, 'Failed: $e');
 
 /// Administrator: type a new password for another person (see
 /// [_SetPasswordDialog] for how it is done and what its limit is).
-Future<void> _resetPassword(BuildContext c, UserProfile u) async {
+static Future<void> _resetPassword(BuildContext c, UserProfile u) async {
 if (u.pending) {
 final name = u.name.isEmpty ? 'This user' : u.name;
 await showDialog<void>(
@@ -48250,7 +48784,7 @@ if (msg != null && c.mounted) _toast(c, msg);
 
 /// Administrator: change another person's login (username / e-mail and
 /// password) without a server. See [_ChangeLoginDialog].
-Future<void> _changeLogin(BuildContext c, UserProfile u) async {
+static Future<void> _changeLogin(BuildContext c, UserProfile u) async {
 if (u.pending) {
 await showDialog<void>(
 context: c,
