@@ -128,7 +128,7 @@ class ExamRecord {
 /// Form and subject are NOT stored here: they come from the button.
 class ExamHeading {
   final String examName; // e.g. FINAL EXAM
-  final String academicYear; // e.g. 2026-2027
+  final String academicYear; // e.g. 2025-2026
   final String month; // e.g. June
   final String year; // e.g. 2026
   final String marks; // default marks, e.g. 30
@@ -145,7 +145,7 @@ class ExamHeading {
 
   const ExamHeading({
     this.examName = 'FINAL EXAM',
-    this.academicYear = '2026-2027',
+    this.academicYear = '2025-2026',
     this.month = 'June',
     this.year = '2026',
     this.marks = '30',
@@ -401,12 +401,7 @@ class ZipImportPlan {
 // general settings are shared by all years.
 
 /// '' = the base year (the original collections). Changing it rebuilds the app.
-/// The ONE academic year of this school. Every student, class, exam, result,
-/// attendance record ... lives in this year; there is no year switching.
-const String kSchoolYear = '2026-2027';
-const bool kSchoolYearLocked = true;
-
-final ValueNotifier<String> activeYear = ValueNotifier<String>(kSchoolYear);
+final ValueNotifier<String> activeYear = ValueNotifier<String>('');
 
 /// The year that lives in the original collections, e.g. 2026-2027.
 final ValueNotifier<String> baseYear = ValueNotifier<String>('');
@@ -517,7 +512,7 @@ Future<void> loadYears() async {
     }.toList()
       ..sort((a, b) => b.compareTo(a));
     baseYear.value = base;
-    knownYears.value = [kSchoolYear];
+    knownYears.value = list;
     _globalActiveYear = '${m['active'] ?? ''}'.trim();
     if (activeBranch.value.isEmpty) systemYear.value = _globalActiveYear;
   } catch (_) {
@@ -543,7 +538,7 @@ Future<void> startYearSync() async {
     // a different person signed in: forget the last person's choice
     _yearUid = uid;
     _personalYear = false;
-    activeYear.value = kSchoolYear;
+    activeYear.value = '';
   }
   await loadYears();
   if (newPerson && uid.isNotEmpty) {
@@ -573,7 +568,7 @@ Future<void> startYearSync() async {
           if ('$e'.trim().isNotEmpty) '$e'.trim(),
       }.where((e) => e.isNotEmpty).toList()
         ..sort((a, c) => c.compareTo(a));
-      knownYears.value = [kSchoolYear];
+      knownYears.value = l;
     }
     _globalActiveYear = '${m['active'] ?? ''}'.trim();
     if (activeBranch.value.isEmpty) systemYear.value = _globalActiveYear;
@@ -590,7 +585,6 @@ void _applySystemYear() {
 /// Administrator: change the year for the whole school that is open (the
 /// main school, or one branch - each school has its own school year).
 Future<void> setSchoolYear(String year) async {
-  if (kSchoolYearLocked) return; // one school year only
   if (!isSchoolAdmin) return; // only the administrator
   final y = year.trim();
   final val = y == baseYear.value ? '' : y;
@@ -614,7 +608,6 @@ Future<void> setSchoolYear(String year) async {
 
 /// Everybody else: look at another year on this screen only.
 void switchMyYear(String year) {
-  if (kSchoolYearLocked) return; // one school year only
   if (isSchoolAdmin) return; // the administrator uses setSchoolYear
   final y = year.trim();
   final next = (y == baseYear.value) ? '' : y;
@@ -652,15 +645,13 @@ Future<String> _loadMyYear(String uid) async {
 
 /// Open another academic year: everything on screen reloads from that year.
 void _openYear(String next) {
-  // the school works in one year only (kSchoolYear), whatever is asked
-  if (activeYear.value == kSchoolYear) return;
+  if (next == activeYear.value) return;
   _clearScopeCaches();
-  activeYear.value = kSchoolYear;
+  activeYear.value = next;
 }
 
 /// Adds a new year to the list (and remembers it for everyone).
 Future<void> addYear(String year) async {
-  if (kSchoolYearLocked) return; // one school year only
   if (!isSchoolAdmin) return; // only the administrator
   final y = year.trim();
   if (!validYearName(y)) return;
@@ -1117,7 +1108,6 @@ Widget _emptyYearView(BuildContext context) {
 }
 
 Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
-  if (kSchoolYearLocked) return; // one school year only
   await loadYears();
   if (!context.mounted) return;
   final ctl = TextEditingController();
@@ -1279,6 +1269,295 @@ Future<void> showYearDialog(BuildContext context, {required bool admin}) async {
     ),
   );
   ctl.dispose();
+}
+
+// ---- Move the data of other years into ONE year, for every school --------
+
+/// A collection of ANY school for ANY year ('' school = the main school).
+CollectionReference<Map<String, dynamic>> _colOfSchoolYear(
+    String branch, String year, String name) {
+  final db = FirebaseFirestore.instance;
+  if (branch.isNotEmpty) {
+    final yy = year.isNotEmpty
+        ? year
+        : (baseYear.value.isNotEmpty ? baseYear.value : 'default');
+    return db
+        .collection('branches')
+        .doc(branch)
+        .collection('years')
+        .doc(yy)
+        .collection(name);
+  }
+  if (year.isEmpty || year == baseYear.value) return db.collection(name);
+  return db.collection('years').doc(year).collection(name);
+}
+
+class _YearMoveResult {
+  int moved = 0; // documents moved into the target year
+  int kept = 0; // documents left where they were (same id already in target)
+}
+
+/// Moves one collection from [src] to [dst]. A document whose id already
+/// exists in [dst] is NOT overwritten: it stays in [src] and is counted as
+/// kept, so nothing is ever lost.
+Future<void> _moveCollection(CollectionReference<Map<String, dynamic>> src,
+    CollectionReference<Map<String, dynamic>> dst, _YearMoveResult res) async {
+  final db = FirebaseFirestore.instance;
+  DocumentSnapshot<Map<String, dynamic>>? last;
+  while (true) {
+    Query<Map<String, dynamic>> q =
+    src.orderBy(FieldPath.documentId).limit(200);
+    if (last != null) q = q.startAfterDocument(last);
+    final snap = await q.get();
+    if (snap.docs.isEmpty) return;
+    final exists = await Future.wait([
+      for (final d in snap.docs) dst.doc(d.id).get().then((x) => x.exists),
+    ]);
+    final b = db.batch();
+    var ops = 0;
+    for (var i = 0; i < snap.docs.length; i++) {
+      final d = snap.docs[i];
+      if (exists[i]) {
+        res.kept++;
+        continue;
+      }
+      b.set(dst.doc(d.id), d.data());
+      b.delete(d.reference);
+      res.moved++;
+      ops++;
+    }
+    if (ops > 0) await b.commit();
+    last = snap.docs.last;
+    if (snap.docs.length < 200) return;
+  }
+}
+
+/// System administrator: moves everything of the [sources] years into the
+/// [target] year, for each school in [schoolIds] ('' = the main school).
+Future<_YearMoveResult> moveYearData({
+  required String target,
+  required List<String> sources,
+  required List<String> schoolIds,
+  void Function(String)? onProgress,
+}) async {
+  if (!isSystemAdmin) throw Exception('Only the administrator can do this');
+  if (!knownYears.value.contains(target)) {
+    throw Exception('Unknown year $target');
+  }
+  final res = _YearMoveResult();
+  for (final sid in schoolIds) {
+    for (final from in sources) {
+      if (from == target) continue;
+      for (final n in _yearCollections) {
+        onProgress?.call('$from → $target · $n');
+        await _moveCollection(_colOfSchoolYear(sid, from, n),
+            _colOfSchoolYear(sid, target, n), res);
+      }
+    }
+  }
+  _clearScopeCaches();
+  return res;
+}
+
+/// The "Years" window of the statistics page. Returns true when data moved.
+Future<bool> showMoveYearsDialog(BuildContext context,
+    List<SchoolBranch> schools, String defaultTarget) async {
+  await loadYears();
+  if (!context.mounted) return false;
+  final years = knownYears.value.toList();
+  var target = years.contains(defaultTarget)
+      ? defaultTarget
+      : (years.isEmpty ? '' : years.first);
+  final from = <String>{for (final y in years) if (y != target) y};
+  final chosen = <String>{for (final s in schools) s.id};
+  var running = false;
+  var changed = false;
+  String progress = '';
+  String? result;
+  String? error;
+
+  await showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) {
+        final cs = Theme.of(ctx).colorScheme;
+
+        Future<void> run() async {
+          final ok = await showDialog<bool>(
+            context: ctx,
+            builder: (c2) => AlertDialog(
+              title: Text('Move data into $target?'),
+              content: Text(
+                  'Everything of ${from.join(', ')} (students, classes, '
+                      'exams, results, attendance, finance ...) in '
+                      '${chosen.length} school${chosen.length == 1 ? '' : 's'} '
+                      'will be moved into $target.\n\n'
+                      'A record that already exists in $target is not '
+                      'overwritten: it stays in its old year.'),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(c2, false),
+                    child: const Text('Cancel')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(c2, true),
+                    child: const Text('Move')),
+              ],
+            ),
+          );
+          if (ok != true || !ctx.mounted) return;
+          setD(() {
+            running = true;
+            error = null;
+            result = null;
+            progress = 'Starting ...';
+          });
+          try {
+            final r = await moveYearData(
+              target: target,
+              sources: from.toList(),
+              schoolIds: chosen.toList(),
+              onProgress: (p) {
+                if (ctx.mounted) setD(() => progress = p);
+              },
+            );
+            changed = changed || r.moved > 0;
+            if (ctx.mounted) {
+              setD(() => result = '${r.moved} records moved into $target'
+                  '${r.kept > 0 ? ' · ${r.kept} left in their old year '
+                  '(already in $target)' : ''}.');
+            }
+          } catch (e) {
+            if (ctx.mounted) {
+              setD(() => error = '$e'.replaceFirst('Exception: ', ''));
+            }
+          } finally {
+            if (ctx.mounted) setD(() => running = false);
+          }
+        }
+
+        return AlertDialog(
+          title: const Text('Manage years of all schools'),
+          content: SizedBox(
+            width: 400,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                      'Pick the year that should receive the data, then the '
+                          'years to move into it and the schools it applies to.',
+                      style: TextStyle(fontSize: 13, color: Colors.black54)),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    value: target.isEmpty ? null : target,
+                    isDense: true,
+                    decoration: const InputDecoration(
+                        labelText: 'Move data TO this year',
+                        border: OutlineInputBorder(),
+                        isDense: true),
+                    items: [
+                      for (final y in years)
+                        DropdownMenuItem(
+                            value: y,
+                            child: Text(y == baseYear.value
+                                ? '$y (original records)'
+                                : y)),
+                    ],
+                    onChanged: running
+                        ? null
+                        : (v) => setD(() {
+                      target = v ?? target;
+                      from
+                        ..clear()
+                        ..addAll(
+                            [for (final y in years) if (y != target) y]);
+                    }),
+                  ),
+                  const SizedBox(height: 10),
+                  const Text('Years to move FROM',
+                      style:
+                      TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800)),
+                  if (years.length < 2)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 6),
+                      child: Text('There is only one year.',
+                          style: TextStyle(fontSize: 12.5)),
+                    ),
+                  for (final y in years)
+                    if (y != target)
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        value: from.contains(y),
+                        title: Text(y == baseYear.value
+                            ? '$y (original records)'
+                            : y),
+                        onChanged: running
+                            ? null
+                            : (v) => setD(
+                                () => v == true ? from.add(y) : from.remove(y)),
+                      ),
+                  const SizedBox(height: 6),
+                  const Text('Schools',
+                      style:
+                      TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800)),
+                  for (final s in schools)
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      value: chosen.contains(s.id),
+                      title: Text(s.name),
+                      onChanged: running
+                          ? null
+                          : (v) => setD(() =>
+                      v == true ? chosen.add(s.id) : chosen.remove(s.id)),
+                    ),
+                  if (running) ...[
+                    const SizedBox(height: 10),
+                    const LinearProgressIndicator(),
+                    const SizedBox(height: 4),
+                    Text(progress, style: const TextStyle(fontSize: 12)),
+                  ],
+                  if (result != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: Text(result!,
+                          style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF2E7D32))),
+                    ),
+                  if (error != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: Text(error!,
+                          style: TextStyle(fontSize: 12.5, color: cs.error)),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: running ? null : () => Navigator.pop(ctx),
+                child: const Text('Close')),
+            FilledButton.icon(
+              onPressed: (running || from.isEmpty || chosen.isEmpty)
+                  ? null
+                  : run,
+              icon: const Icon(Icons.drive_file_move_outlined, size: 18),
+              label: const Text('Move data'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+  return changed;
 }
 
 // ======================= SCHOOLS / BRANCHES =======================
@@ -3091,6 +3370,21 @@ class _SchoolsDashboardState extends State<_SchoolsDashboard> {
   icon: Icons.picture_as_pdf,
   color: const Color(0xFFC62828),
   onTap: snap.hasData ? () => _export(false) : null,
+  ),
+  if (isSystemAdmin)
+  _BarAction(
+  label: 'Years',
+  tooltip:
+  'Manage the years of all schools and move data to the selected year',
+  icon: Icons.drive_file_move_outlined,
+  color: const Color(0xFF1565C0),
+  onTap: () async {
+  final moved = await showMoveYearsDialog(
+  context, widget.items, shownYear);
+  if (moved && mounted) {
+  setState(() => _future = _load());
+  }
+  },
   ),
   ],
   ],
@@ -9867,7 +10161,7 @@ class _ExamHeadingDialogState extends State<ExamHeadingDialog> {
             Row(children: [
               Expanded(
                   child: _field('Academic year', _academicYear,
-                      hint: '2026-2027')),
+                      hint: '2025-2026')),
               const SizedBox(width: 10),
               Expanded(child: _field('Month', _month, hint: 'June')),
               const SizedBox(width: 10),
@@ -15364,6 +15658,23 @@ class _YearSwitchButtonState extends State<_YearSwitchButton> {
                           fontWeight: activeYear.value.isEmpty
                               ? FontWeight.w500
                               : FontWeight.w800)),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () => showYearDialog(context, admin: _admin),
+                  child: Padding(
+                    padding:
+                    const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(Icons.autorenew, size: 15, color: cs.primary),
+                      const SizedBox(width: 3),
+                      Text('Switch',
+                          style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: cs.primary)),
+                    ]),
+                  ),
+                ),
               ],
             ),
           );
