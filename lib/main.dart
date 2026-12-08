@@ -18271,7 +18271,7 @@ const _kPartTypes = [
 
 /// The default name of the app, used until the administrator changes it in
 /// Settings > School > App name.
-const String kDefaultAppName = "Ma'arif";
+const String kDefaultAppName = "Welcome";
 
 /// The name of the app as shown on the sign-in page, the home page and the
 /// Exam table. Signed-in users get it from settings/app; the sign-in page
