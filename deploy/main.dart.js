@@ -40028,7 +40028,7 @@ b1=b0.b
 if(typeof b1=="string")a8.j(0,A.c(b0.a),b1)}}else a8=B.cP
 a9=typeof f0.h(0,c5)=="number"?B.k.aD(B.m.J(A.fQ(f0.h(0,c5))),0,365):7
 b0=A.rQ(f0.h(0,c6))&&A.i9(f0.h(0,c6))
-b1=typeof f0.h(0,c7)=="string"&&B.f.t(A.bu(f0.h(0,c7))).length!==0?B.f.t(A.bu(f0.h(0,c7))):"Ma'arif"
+b1=typeof f0.h(0,c7)=="string"&&B.f.t(A.bu(f0.h(0,c7))).length!==0?B.f.t(A.bu(f0.h(0,c7))):"Welcome"
 if(e9.b(f0.h(0,c8))){b2=A.a([],t.vB)
 for(b3=J.aj(e9.a(f0.h(0,c8)));b3.n();){h=b3.gB()
 if(p.b(h)){b4=typeof h.h(0,"label")=="string"?B.f.t(A.bu(h.h(0,"label"))):""
@@ -160040,7 +160040,7 @@ return s.cx?null:s.xB()},
 $S:4}
 A.bAM.prototype={
 $0(){var s=this.a
-s.gLj().sbB("Ma'arif")
+s.gLj().sbB("Welcome")
 s.xB()},
 $S:0}
 A.bBy.prototype={
@@ -179589,7 +179589,7 @@ $.c1B=q
 r=A.H(B.z3,r)
 $.c1z=r
 s.sA(B.Cd)
-$.qd().sA("Ma'arif")
+$.qd().sA("Welcome")
 A.cab()
 $.bY7=null}else{$.aB().lU()
 $.eD().lU()
@@ -180206,7 +180206,7 @@ s=p==null?null:p.h(0,"logoBase64")
 if(typeof s=="string"&&s.length!==0&&$.eD().a.a==null)try{$.eD().sA(new A.pK(B.d1.b0(s),1,1,B.l2,"center",60,B.R,0.12,0.6))}catch(q){}p=a.aa()
 r=p==null?null:p.h(0,"appName")
 if(typeof r=="string"&&B.f.t(r).length!==0)$.qd().sA(B.f.t(r))
-else $.qd().sA("Ma'arif")
+else $.qd().sA("Welcome")
 p=this.a
 if(p.c==null)return
 p.u(new A.blq(p,o))},
@@ -194128,7 +194128,7 @@ B.Nn=s([B.bj9,B.bja,B.bj8],t.vB)
 B.iq=new A.cg(B.bU,[],A.aJ("cg<d,I>"))
 B.Ls=s(["Cash","Mobile money","Bank"],t.s)
 B.MR=s([5],t.t)
-B.Cd=new A.fT(1,100,B.Tw,B.Tx,B.NY,B.bbn,90,75,B.R,B.R,B.R,B.d4,B.zE,B.Ty,"","",B.R,B.NP,B.Ob,B.Of,B.O_,!0,!0,!0,B.cP,7,B.Nn,!1,"Ma'arif","USD",B.iq,B.Ls,B.MR,"","",21,22,40)
+B.Cd=new A.fT(1,100,B.Tw,B.Tx,B.NY,B.bbn,90,75,B.R,B.R,B.R,B.d4,B.zE,B.Ty,"","",B.R,B.NP,B.Ob,B.Of,B.O_,!0,!0,!0,B.cP,7,B.Nn,!1,"Welcome","USD",B.iq,B.Ls,B.MR,"","",21,22,40)
 B.a2k=new A.aqV(!1,127)
 B.a2l=new A.aqW(127)
 B.vx=new A.MM(0,"polite")
@@ -204740,7 +204740,7 @@ r($,"c0W","EK",()=>A.a6P(B.Nv,!0,t.N))
 r($,"c0T","bTR",()=>A.a6P(B.NZ,!0,t.N))
 s($,"cwG","caD",()=>A.aV("d MMM y"))
 s($,"cCZ","eD",()=>new A.SW(B.bjp,$.a7()))
-s($,"cCg","qd",()=>A.mj("Ma'arif",t.N))
+s($,"cCg","qd",()=>A.mj("Welcome",t.N))
 s($,"cCh","aB",()=>new A.a2j(B.Cd,$.a7()))
 s($,"cyZ","vv",()=>A.aBU())
 s($,"cz_","cbT",()=>A.Z("^(?:form\\s*)?(\\d{1,2})\\s*[-_/ ]?\\s*([A-Za-z](?:[\\s\\-_.]*\\d+|[\\s\\-_.]+[A-Za-z])?)$",!1,!1,!1))
