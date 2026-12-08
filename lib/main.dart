@@ -14423,14 +14423,20 @@ Future<void> ensureUserProfile(User user) async {
     final admins = await users.where('role', isEqualTo: 'admin').limit(1).get();
     final email = user.email ?? '';
     final firstAdmin = admins.docs.isEmpty;
+    if (!firstAdmin) {
+      // Only the administrator creates accounts: someone without a profile
+      // made by the administrator cannot sign in.
+      _profilesEnsured.remove(user.uid);
+      loginNotice.value = 'This account was not created by the '
+          'administrator. Please ask the administrator to add you.';
+      await FirebaseAuth.instance.signOut();
+      return;
+    }
+    // no administrator exists yet: the first account becomes the owner
     await mine.set({
-      'role': firstAdmin
-          ? 'admin'
-          : (email.endsWith('@$kStudentEmailDomain') ? 'student' : 'teacher'),
+      'role': 'admin',
       'name': email.contains('@') ? email.split('@').first : email,
       'email': email,
-      // a deleted user who signs in again must be approved again
-      if (!firstAdmin) 'approved': false,
       'createdAt': FieldValue.serverTimestamp(),
     });
   } catch (e) {
@@ -14874,7 +14880,7 @@ class _WaitingApprovalScreen extends StatelessWidget {
                           ? 'The administrator did not approve this account. '
                           'Please contact the school administrator.'
                           : 'Your account was created. An administrator must '
-                          'approve it before you can use Ma\'arif. '
+                          'approve it before you can use the app. '
                           'This page opens by itself once you are approved.',
                       textAlign: TextAlign.center,
                       style: const TextStyle(fontSize: 13.5)),
@@ -21368,7 +21374,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return <(String, List<Widget>)>[
         ('Users', <Widget>[const _PermissionsCard(part: 1)]),
         ('Default access', <Widget>[const _PermissionsCard(part: 2)]),
-        if (isSystemAdmin) ('Sign up', <Widget>[_signUpCard(s)]), // shared sign-in page
       ];
     }
     if (id == 6) {
@@ -49444,19 +49449,6 @@ child: CircularProgressIndicator(strokeWidth: 2))
 ? 'Sign in'
     : (_step == 0 ? 'Next' : 'Create account')),
 ),
-),
-if (!profileStep && !_hideSignUp)
-TextButton(
-onPressed: _busy
-? null
-    : () => setState(() {
-_signUp = !_signUp;
-_step = 0;
-_error = null;
-}),
-child: Text(_signUp
-? 'Already have an account? Sign in'
-    : "Don't have an account? Sign up"),
 ),
 ]),
 ),
