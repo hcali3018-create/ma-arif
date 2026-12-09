@@ -30527,6 +30527,9 @@ FirebaseFirestore.instance
 late Future<List<_AttEntry>> _attFuture = _loadAttendance();
 late Future<Map<String, ResultMarks>> _resFuture = _loadResults();
 final Map<String, bool> _exp = {}; // exam card open / closed
+/// Exam picked on the Results tab only (null = the active exam). The other
+/// tabs keep using the active exam.
+String? _resultsExam;
 bool _printing = false;
 late Future<_RealSection> _secFuture = _loadRealSection();
 /// True for an administrator: may edit everything here.
@@ -30633,13 +30636,14 @@ return m[widget.student.id] ?? (_twin == null ? null : m[_twin]);
 
 /// The exams to show: a teacher only sees the open exams and the subjects
 /// they teach; an administrator sees everything.
-List<_ExamView> _views(Map<String, ResultMarks> data) {
+List<_ExamView> _views(Map<String, ResultMarks> data, {String? exam}) {
 final t = teacherScope.value;
 final st = appSettings.value;
 final out = <_ExamView>[];
+final only = exam ?? st.currentExam;
 for (final e in data.keys) {
-// only the current / active exam
-if (st.currentExam.isNotEmpty && e != st.currentExam) continue;
+// only the chosen exam (the current / active exam unless one was picked)
+if (only.isNotEmpty && e != only) continue;
 final open = st.isExamOpen(e);
 if (t.restricted && !open) continue;
 final entry = _cheatOf(e);
@@ -30673,6 +30677,80 @@ return out;
 }
 
 String _f1(double v) => _fmtMark(double.parse(v.toStringAsFixed(1)));
+
+/// Exams that can be chosen on the Results tab.
+List<String> _resultExamChoices(Map<String, ResultMarks> data) {
+final st = appSettings.value;
+final t = teacherScope.value;
+final seen = <String>{};
+final out = <String>[];
+void add(String e) {
+if (e.isEmpty || !seen.add(e)) return;
+if (t.restricted && !st.isExamOpen(e) && e != st.currentExam) return;
+out.add(e);
+}
+
+add(st.currentExam);
+for (final e in st.examOptions) {
+add(e);
+}
+for (final e in data.keys) {
+add(e);
+}
+return out;
+}
+
+/// Lets the person look at the result of any exam. Only the Results tab
+/// uses this choice; the other tabs keep showing the active exam.
+Widget _resultsExamPicker(Map<String, ResultMarks> data) {
+final cur = appSettings.value.currentExam;
+final choices = _resultExamChoices(data);
+final value = _resultsExam ?? (cur.isNotEmpty ? cur : null);
+return Padding(
+padding: const EdgeInsets.only(bottom: 10),
+child: Align(
+alignment: Alignment.centerLeft,
+child: Container(
+padding: const EdgeInsets.only(left: 12, right: 6),
+decoration: BoxDecoration(
+color: const Color(0xFFE3F2FD),
+borderRadius: BorderRadius.circular(20),
+),
+child: Row(mainAxisSize: MainAxisSize.min, children: [
+const Icon(Icons.assignment_outlined,
+size: 15, color: Color(0xFF1565C0)),
+const SizedBox(width: 6),
+const Text('Exam:',
+style: TextStyle(
+fontSize: 12.5,
+fontWeight: FontWeight.w700,
+color: Color(0xFF1565C0))),
+const SizedBox(width: 6),
+DropdownButtonHideUnderline(
+child: DropdownButton<String>(
+value: value,
+isDense: true,
+hint: const Text('All exams'),
+borderRadius: BorderRadius.circular(12),
+style: const TextStyle(
+fontSize: 12.5,
+fontWeight: FontWeight.w700,
+color: Color(0xFF1565C0)),
+items: [
+for (final e in choices)
+DropdownMenuItem<String>(
+value: e,
+child: Text(e == cur ? '$e (active)' : e),
+),
+],
+onChanged: (v) => setState(() => _resultsExam = v),
+),
+),
+]),
+),
+),
+);
+}
 
 /// Tells which exam the Results / Exam attendance tabs are showing.
 Widget _examBadge() => Padding(
@@ -32067,7 +32145,9 @@ return const Center(child: CircularProgressIndicator());
 return ValueListenableBuilder<Map<String, Map<String, CheatEntry>>>(
 valueListenable: CheatService.byExam,
 builder: (context, _, __) {
-final views = _views(snap.data!);
+final views = _views(snap.data!, exam: _resultsExam);
+final picker = _resultsExamPicker(snap.data!);
+final shownExam = _resultsExam ?? appSettings.value.currentExam;
 final addBtn = Padding(
 padding: const EdgeInsets.only(bottom: 12),
 child: Align(
@@ -32078,12 +32158,13 @@ child: _smallBtn(Icons.add, 'Add exam result',
 );
 if (views.isEmpty) {
 final empty = _msg(
-'No results yet for this student in ${appSettings.value.currentExam}.',
+shownExam.isEmpty
+? 'No results yet for this student.'
+    : 'No results yet for this student in $shownExam.',
 Icons.emoji_events_outlined);
-if (!_admin) return empty;
 return ListView(
 padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
-children: [addBtn, empty],
+children: [picker, if (_admin) addBtn, empty],
 );
 }
 return RefreshIndicator(
@@ -32095,7 +32176,7 @@ child: ListView(
 physics: const AlwaysScrollableScrollPhysics(),
 padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
-_examBadge(),
+picker,
 if (_admin) addBtn,
 _overallCard(views),
 for (var i = 0; i < views.length; i++)
