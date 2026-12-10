@@ -6103,9 +6103,20 @@ class ExamService {
         for (final l in [...AppSettings.gradeLetters, 'F'])
           if ((gradeCount[l] ?? 0) > 0) '$l: ${gradeCount[l]}'
       ].join('   ');
-      final infoLine = sum
+      // exams ticked for the report that have no mark at all for these
+      // students: they add nothing, so say so instead of silently showing
+      // the other exam only
+      final noMarksExams = [
+        for (final e in exams)
+          if (!g.rows.any((r) => r.subjectRaw.values.any((m) => m[e] != null)))
+            e
+      ];
+      final infoLine = (sum
           ? 'Total of: ${exams.join(' + ')}'
-          : 'Weights: ${exams.map((e) => '$e ${_n1((weights[e] ?? 0) / total * 100)}%').join('  |  ')}';
+          : 'Weights: ${exams.map((e) => '$e ${_n1((weights[e] ?? 0) / total * 100)}%').join('  |  ')}') +
+          (noMarksExams.isEmpty
+              ? ''
+              : '  |  No marks entered yet: ${noMarksExams.join(', ')}');
 
       doc.addPage(pw.MultiPage(
         maxPages: 100000,
@@ -29995,7 +30006,19 @@ final Map<String, double> counted;
 final Set<String> cheatedSubs;
 final bool cheatedAll, open;
 const _ExamView(this.exam, this.marks, this.counted, this.cheatedSubs,
-this.cheatedAll, this.open);
+this.cheatedAll, this.open,
+{this.maxes, this.parts, this.examNames, this.examTotals});
+
+/// Combined card only: subject -> what the added mark is out of.
+final Map<String, double>? maxes;
+
+/// Combined card only: subject -> the mark of each exam (same order as
+/// [examNames]), "–" where an exam has no mark.
+final Map<String, List<String>>? parts;
+
+/// Combined card only: the exams that were added, and the total of each.
+final List<String>? examNames;
+final List<String>? examTotals;
 double get total => counted.values.fold(0.0, (a, b) => a + b);
 double? get average => counted.isEmpty ? null : total / counted.length;
 }
@@ -30007,7 +30030,11 @@ final String subject, grade;
 final double? mark;
 final double max;
 final bool cheated;
-const _RcRow(this.subject, this.mark, this.max, this.grade, this.cheated);
+
+/// Combined card only: the mark of each exam, same order as _RcData.examNames.
+final List<String> parts;
+const _RcRow(this.subject, this.mark, this.max, this.grade, this.cheated,
+{this.parts = const <String>[]});
 }
 
 class _RcData {
@@ -30020,8 +30047,13 @@ final bool cheatedAll, belowMin;
 final List<String> scale;
 final List<String> missing; // subjects that have no mark
 final int attTotal, attPresent, attAbsent;
+
+/// Combined card only: the exams that were added and the total of each.
+final List<String> examNames, examTotals;
 const _RcData({
 this.missing = const [],
+this.examNames = const [],
+this.examTotals = const [],
 required this.name,
 required this.studentNo,
 required this.className,
@@ -30201,7 +30233,7 @@ child: pw.Image(logoImg, height: 52, fit: pw.BoxFit.contain),
 ),
 ),
 pw.Column(children: [
-pw.Text('REPORT CARD',
+pw.Text(d.examNames.isEmpty ? 'REPORT CARD' : 'COMBINED REPORT CARD',
 style: pw.TextStyle(
 fontSize: 19,
 letterSpacing: 4,
@@ -30242,12 +30274,14 @@ pw.Expanded(child: pw.Container(height: 1, color: line)),
 pw.SizedBox(height: 5),
 pw.Table(
 border: pw.TableBorder.all(color: line, width: 0.6),
-columnWidths: const {
-0: pw.FixedColumnWidth(28),
-1: pw.FlexColumnWidth(),
-2: pw.FixedColumnWidth(70),
-3: pw.FixedColumnWidth(60),
-4: pw.FixedColumnWidth(56),
+columnWidths: <int, pw.TableColumnWidth>{
+0: const pw.FixedColumnWidth(28),
+1: const pw.FlexColumnWidth(),
+for (var i = 0; i < d.examNames.length; i++)
+2 + i: pw.FixedColumnWidth(d.examNames.length > 3 ? 48 : 62),
+2 + d.examNames.length: const pw.FixedColumnWidth(70),
+3 + d.examNames.length: const pw.FixedColumnWidth(60),
+4 + d.examNames.length: const pw.FixedColumnWidth(56),
 },
 children: [
 pw.TableRow(
@@ -30256,6 +30290,8 @@ children: [
 cell('#', bold: true, color: PdfColors.white, size: 9.5),
 cell('SUBJECT',
 bold: true, left: true, color: PdfColors.white, size: 9.5),
+for (final x in d.examNames)
+cell(x, bold: true, color: PdfColors.white, size: 8.5),
 cell('MARKS',
 bold: true, color: PdfColors.white, size: 9.5),
 cell('MAX', bold: true, color: PdfColors.white, size: 9.5),
@@ -30270,6 +30306,7 @@ pw.BoxDecoration(color: i.isOdd ? zebra : PdfColors.white),
 children: [
 cell('${i + 1}'),
 cell(d.rows[i].subject, left: true, bold: true),
+for (final p in d.rows[i].parts) cell(p),
 d.rows[i].cheated
 ? cell('Cheated', bold: true, color: red, size: 9.5)
     : cell(d.rows[i].mark == null ? '-' : m(d.rows[i].mark!),
@@ -30292,6 +30329,7 @@ decoration: const pw.BoxDecoration(color: zebra),
 children: [
 cell(''),
 cell('Grand Total', left: true, bold: true, color: navy),
+for (final tt in d.examTotals) cell(tt, bold: true, color: navy),
 cell(m(d.total), bold: true, color: navy),
 cell(m(d.totalMax), bold: true, color: navy),
 cell(d.grade ?? '-',
@@ -30525,11 +30563,18 @@ FirebaseFirestore.instance
     .doc(widget.student.id)
     .snapshots();
 late Future<List<_AttEntry>> _attFuture = _loadAttendance();
+/// Attendance of the exam picked on the Results / Exam attendance tabs
+/// (the active exam until one is picked). The other tabs use _attFuture.
+late Future<List<_AttEntry>> _examAttFuture = _loadAttendance();
 late Future<Map<String, ResultMarks>> _resFuture = _loadResults();
 final Map<String, bool> _exp = {}; // exam card open / closed
 /// Exam picked on the Results tab only (null = the active exam). The other
 /// tabs keep using the active exam.
-String? _resultsExam;
+Set<String> _pickedExams = <String>{};
+
+/// The exams picked on the Results / Exam attendance tabs (null = the
+/// active exam).
+Set<String>? get _chosen => _pickedExams.isEmpty ? null : _pickedExams;
 bool _printing = false;
 late Future<_RealSection> _secFuture = _loadRealSection();
 /// True for an administrator: may edit everything here.
@@ -30636,14 +30681,15 @@ return m[widget.student.id] ?? (_twin == null ? null : m[_twin]);
 
 /// The exams to show: a teacher only sees the open exams and the subjects
 /// they teach; an administrator sees everything.
-List<_ExamView> _views(Map<String, ResultMarks> data, {String? exam}) {
+List<_ExamView> _views(Map<String, ResultMarks> data, {Set<String>? exams}) {
 final t = teacherScope.value;
 final st = appSettings.value;
 final out = <_ExamView>[];
-final only = exam ?? st.currentExam;
+final only = exams ??
+(st.currentExam.isEmpty ? <String>{} : <String>{st.currentExam});
 for (final e in data.keys) {
-// only the chosen exam (the current / active exam unless one was picked)
-if (only.isNotEmpty && e != only) continue;
+// only the chosen exams (the current / active exam unless some were picked)
+if (only.isNotEmpty && !only.contains(e)) continue;
 final open = st.isExamOpen(e);
 if (t.restricted && !open) continue;
 final entry = _cheatOf(e);
@@ -30700,18 +30746,25 @@ add(e);
 return out;
 }
 
-/// Lets the person look at the result of any exam. Only the Results tab
-/// uses this choice; the other tabs keep showing the active exam.
+/// Lets the person pick one or SEVERAL exams. Only the Results and Exam
+/// attendance tabs use this choice; the other tabs keep the active exam.
 Widget _resultsExamPicker(Map<String, ResultMarks> data) {
 final cur = appSettings.value.currentExam;
 final choices = _resultExamChoices(data);
-final value = _resultsExam ?? (cur.isNotEmpty ? cur : null);
+final label = _pickedExams.isEmpty
+? (cur.isEmpty ? 'All exams' : '$cur (active)')
+    : _pickedExams.length <= 2
+? _pickedExams.join(' + ')
+    : '${_pickedExams.length} exams';
 return Padding(
 padding: const EdgeInsets.only(bottom: 10),
 child: Align(
 alignment: Alignment.centerLeft,
+child: InkWell(
+borderRadius: BorderRadius.circular(20),
+onTap: () => _pickExams(choices),
 child: Container(
-padding: const EdgeInsets.only(left: 12, right: 6),
+padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
 decoration: BoxDecoration(
 color: const Color(0xFFE3F2FD),
 borderRadius: BorderRadius.circular(20),
@@ -30720,36 +30773,115 @@ child: Row(mainAxisSize: MainAxisSize.min, children: [
 const Icon(Icons.assignment_outlined,
 size: 15, color: Color(0xFF1565C0)),
 const SizedBox(width: 6),
-const Text('Exam:',
-style: TextStyle(
-fontSize: 12.5,
-fontWeight: FontWeight.w700,
-color: Color(0xFF1565C0))),
-const SizedBox(width: 6),
-DropdownButtonHideUnderline(
-child: DropdownButton<String>(
-value: value,
-isDense: true,
-hint: const Text('All exams'),
-borderRadius: BorderRadius.circular(12),
+Flexible(
+child: Text('Exam: $label',
+overflow: TextOverflow.ellipsis,
 style: const TextStyle(
 fontSize: 12.5,
 fontWeight: FontWeight.w700,
-color: Color(0xFF1565C0)),
-items: [
+color: Color(0xFF1565C0))),
+),
+const SizedBox(width: 4),
+const Icon(Icons.arrow_drop_down, color: Color(0xFF1565C0)),
+]),
+),
+),
+),
+);
+}
+
+/// Tick one or more exams. Two or more show the combined (added) marks of
+/// every subject.
+Future<void> _pickExams(List<String> choices) async {
+final cur = appSettings.value.currentExam;
+final sel = <String>{
+if (_pickedExams.isNotEmpty) ..._pickedExams else if (cur.isNotEmpty) cur
+};
+final res = await showDialog<Set<String>>(
+context: context,
+builder: (ctx) => StatefulBuilder(
+builder: (ctx, setD) => AlertDialog(
+title: const Text('Choose exams'),
+content: SizedBox(
+width: 360,
+child: SingleChildScrollView(
+child: Column(mainAxisSize: MainAxisSize.min, children: [
 for (final e in choices)
-DropdownMenuItem<String>(
-value: e,
-child: Text(e == cur ? '$e (active)' : e),
-),
-],
-onChanged: (v) => setState(() => _resultsExam = v),
-),
+CheckboxListTile(
+dense: true,
+contentPadding: EdgeInsets.zero,
+value: sel.contains(e),
+title: Text(e == cur ? '$e (active)' : e),
+onChanged: (v) => setD(() {
+if (v == true) {
+sel.add(e);
+} else {
+sel.remove(e);
+}
+}),
 ),
 ]),
 ),
 ),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx),
+child: const Text('Cancel')),
+TextButton(
+onPressed: () => Navigator.pop(ctx, <String>{}),
+child: const Text('Active exam')),
+FilledButton(
+onPressed:
+sel.isEmpty ? null : () => Navigator.pop(ctx, Set<String>.of(sel)),
+child: const Text('Show')),
+],
+),
+),
 );
+if (res == null || !mounted) return;
+setState(() {
+_pickedExams = res;
+_examAttFuture = _loadAttendance(exams: _chosen);
+});
+}
+
+/// The picked exams joined into ONE report card: a column for each exam's
+/// mark, then the ADDED total (Monthly1 8 + Mid-term 5 = 13), out of the
+/// added maximums.
+_ExamView _combinedView(List<_ExamView> views) {
+final form = widget.section.form;
+final known = <String>{for (final v in views) ...v.counted.keys};
+final subjects = <String>[
+for (final x in ExamService.subjects)
+if (known.contains(x)) x,
+...(known.where((x) => !ExamService.subjects.contains(x)).toList()..sort()),
+];
+final marks = <String, double>{};
+final maxes = <String, double>{};
+final parts = <String, List<String>>{};
+for (final sub in subjects) {
+var sum = 0.0, mx = 0.0;
+final shown = <String>[];
+for (final v in views) {
+final m = v.counted[sub];
+if (m == null) {
+shown.add('–');
+} else {
+sum += m;
+mx += maxMarkOf(v.exam, form);
+shown.add(_fmtMark(m));
+}
+}
+marks[sub] = sum;
+maxes[sub] = mx;
+parts[sub] = shown;
+}
+return _ExamView(views.map((v) => v.exam).join(' + '), marks,
+Map<String, double>.of(marks), <String>{}, false, true,
+maxes: maxes,
+parts: parts,
+examNames: [for (final v in views) v.exam],
+examTotals: [for (final v in views) _fmtMark(v.total)]);
 }
 
 /// Tells which exam the Results / Exam attendance tabs are showing.
@@ -30779,15 +30911,18 @@ color: Color(0xFF1565C0))),
 
 /// Every register (any section, any date) that has a mark for this
 /// student. Queries one field path, so no extra Firestore index is needed.
-Future<List<_AttEntry>> _loadAttendance() async {
+Future<List<_AttEntry>> _loadAttendance({Set<String>? exams}) async {
 final all = await _loadAttendanceOf(widget.student.id);
-final cur = appSettings.value.currentExam;
-// only the registers of the current / active exam
+final cur = exams ??
+(appSettings.value.currentExam.isEmpty
+? <String>{}
+    : <String>{appSettings.value.currentExam});
+// only the registers of the chosen exams (the active exam by default)
 return cur.isEmpty
 ? all
     : [
 for (final e in all)
-if (e.belongsToExam(cur)) e
+if (cur.any((x) => e.belongsToExam(x))) e
 ];
 }
 
@@ -31598,7 +31733,14 @@ color: _gradeColor(g))),
 Future<_RcData> _cardData(_ExamView v) async {
 final avg = v.average;
 final limits = appSettings.value.limitsFor(v.exam, widget.section.form);
-final maxMark = limits.maxMark > 0 ? limits.maxMark : 100.0;
+final combined = v.maxes != null;
+final combinedMax = combined
+? [for (final x in v.counted.keys) v.maxes![x] ?? 0.0]
+    .fold(0.0, (a, b) => a + b)
+    : 0.0;
+final maxMark = combined
+? (v.counted.isEmpty ? 100.0 : combinedMax / v.counted.length)
+    : (limits.maxMark > 0 ? limits.maxMark : 100.0);
 final g = avg == null ? null : _gradeOf(avg, max: maxMark, form: widget.section.form);
 final subs = <String>[
 for (final s in ExamService.subjects)
@@ -31615,7 +31757,7 @@ if (!v.marks.containsKey(s) && !v.cheatedSubs.contains(s)) s,
 ];
 var attTotal = 0, attPresent = 0;
 try {
-final att = await _attFuture;
+final att = await _examAttFuture;
 attTotal = att.length;
 attPresent = att.where((e) => e.present).length;
 } catch (_) {}
@@ -31624,14 +31766,17 @@ try {
 year = (await ExamService().getHeading()).academicYear;
 } catch (_) {}
 final st = appSettings.value;
-final totalMax =
-limits.totalMax > 0 ? limits.totalMax : maxMark * v.counted.length;
+final totalMax = combined
+? combinedMax
+    : (limits.totalMax > 0 ? limits.totalMax : maxMark * v.counted.length);
 return _RcData(
 name: widget.student.name,
 studentNo: widget.student.studentNo,
 className: widget.section.fullName,
 form: widget.section.form,
 exam: v.exam,
+examNames: v.examNames ?? const <String>[],
+examTotals: v.examTotals ?? const <String>[],
 year: year,
 issued: DateFormat('dd-MM-yyyy').format(DateTime.now()),
 missing: missing,
@@ -31640,9 +31785,13 @@ for (final s in subs)
 _RcRow(
 s,
 v.marks[s],
-maxMark,
-v.marks[s] == null ? '-' : _gradeOf(v.marks[s]!, max: maxMark, form: widget.section.form),
+v.maxes?[s] ?? maxMark,
+v.marks[s] == null
+? '-'
+    : _gradeOf(v.marks[s]!,
+max: v.maxes?[s] ?? maxMark, form: widget.section.form),
 v.cheatedAll || v.cheatedSubs.contains(s),
+parts: v.parts?[s] ?? const <String>[],
 ),
 ],
 total: v.total,
@@ -31651,7 +31800,8 @@ average: avg,
 percent: avg == null || maxMark <= 0 ? null : avg / maxMark * 100,
 grade: g,
 cheatedAll: v.cheatedAll,
-belowMin: limits.totalMin > 0 && avg != null && v.total < limits.totalMin,
+belowMin:
+!combined && limits.totalMin > 0 && avg != null && v.total < limits.totalMin,
 scale: [
 for (var i = 0; i < st.gradesFor(widget.section.form).length; i++)
 '${AppSettings.gradeLetters[i]} >= ${_fmtMark(st.gradesFor(widget.section.form)[i])}',
@@ -31735,7 +31885,17 @@ color: fill == null ? Colors.black54 : color)),
 Widget _examCard(_ExamView v, bool expanded) {
 final avg = v.average;
 final limits = appSettings.value.limitsFor(v.exam, widget.section.form);
-final maxMark = limits.maxMark > 0 ? limits.maxMark : 100.0;
+// combined card: every subject is out of the SUM of the exams' maximums
+final combined = v.maxes != null;
+// width of each exam column on the combined card
+final ew = (v.examNames?.length ?? 0) > 2 ? 46.0 : 56.0;
+final combinedMax = combined
+? [for (final x in v.counted.keys) v.maxes![x] ?? 0.0]
+    .fold(0.0, (a, b) => a + b)
+    : 0.0;
+final maxMark = combined
+? (v.counted.isEmpty ? 100.0 : combinedMax / v.counted.length)
+    : (limits.maxMark > 0 ? limits.maxMark : 100.0);
 final g = avg == null ? null : _gradeOf(avg, max: maxMark, form: widget.section.form);
 final gs = g ?? 'F'; // grade used where an average exists
 final subs = <String>[
@@ -31752,10 +31912,11 @@ for (final s in ExamService.subjects)
 if (!v.marks.containsKey(s) && !v.cheatedSubs.contains(s)) s,
 ];
 final belowMin =
-limits.totalMin > 0 && avg != null && v.total < limits.totalMin;
+!combined && limits.totalMin > 0 && avg != null && v.total < limits.totalMin;
 final passed = !v.cheatedAll && avg != null && g != 'F' && !belowMin;
-final totalMax =
-limits.totalMax > 0 ? limits.totalMax : maxMark * v.counted.length;
+final totalMax = combined
+? combinedMax
+    : (limits.totalMax > 0 ? limits.totalMax : maxMark * v.counted.length);
 final pct = avg == null || maxMark <= 0 ? null : avg / maxMark * 100;
 final open = _exp[v.exam] ?? expanded;
 final st = appSettings.value;
@@ -31790,7 +31951,8 @@ return w == null ? Expanded(child: x) : SizedBox(width: w, child: x);
 Widget subjectRow(int i, String sub) {
 final cheated = v.cheatedAll || v.cheatedSubs.contains(sub);
 final mark = v.marks[sub];
-final gr = mark == null ? null : _gradeOf(mark, max: maxMark, form: widget.section.form);
+final rowMax = v.maxes?[sub] ?? maxMark;
+final gr = mark == null ? null : _gradeOf(mark, max: rowMax, form: widget.section.form);
 final c = cheated
 ? kCheatColor
     : gr == null
@@ -31802,11 +31964,14 @@ padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
 child: Row(children: [
 td('${i + 1}', w: 24, color: Colors.black45, size: 12),
 td(sub, left: true, bold: true),
+if (v.parts != null)
+for (final p in v.parts![sub] ?? const <String>[])
+td(p, w: ew, color: Colors.black54, size: 12.5),
 if (cheated)
 td('Cheated', w: 100, color: kCheatColor, bold: true, size: 12.5)
 else ...[
 td(mark == null ? '–' : _fmtMark(mark), w: 54, color: c, bold: true),
-td(_fmtMark(maxMark), w: 44, color: Colors.black54, size: 12.5),
+td(_fmtMark(rowMax), w: 44, color: Colors.black54, size: 12.5),
 td(gr ?? '–', w: 40, color: c, bold: true),
 ],
 ]),
@@ -31837,7 +32002,7 @@ child: logo.bytes != null
 const SizedBox(width: 12),
 Expanded(
 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-const Text('REPORT CARD',
+Text(combined ? 'COMBINED REPORT CARD' : 'REPORT CARD',
 style: TextStyle(
 fontSize: 10.5,
 letterSpacing: 3,
@@ -31863,6 +32028,8 @@ v.cheatedAll
 ? 'Marked as cheated'
     : avg == null
 ? 'No marks counted'
+    : combined
+? 'Total ${_fmtMark(v.total)} / ${_fmtMark(totalMax)} · ${(avg / maxMark * 100).toStringAsFixed(1)}%'
     : 'Average ${_f1(avg)} · Total ${_fmtMark(v.total)}',
 style: const TextStyle(fontSize: 12, color: Colors.white70)),
 ]),
@@ -31935,6 +32102,8 @@ padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
 child: Row(children: [
 th('#', w: 24),
 th('SUBJECT', left: true),
+if (v.examNames != null)
+for (final x in v.examNames!) th(x, w: ew),
 th('MARKS', w: 54),
 th('MAX', w: 44),
 th('GRADE', w: 40),
@@ -31950,6 +32119,9 @@ padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
 child: Row(children: [
 td('', w: 24),
 td('Grand Total', left: true, bold: true, color: _rcNavy),
+if (v.examTotals != null)
+for (final tt in v.examTotals!)
+td(tt, w: ew, bold: true, color: _rcNavy, size: 12.5),
 td(_fmtMark(v.total), w: 54, bold: true, color: _rcNavy),
 td(_fmtMark(totalMax), w: 44, bold: true, color: _rcNavy, size: 12.5),
 td(gs, w: 40, bold: true, color: _gradeColor(gs)),
@@ -31990,7 +32162,9 @@ const SizedBox(height: 14),
 Row(children: [
 _rcBox('${_fmtMark(v.total)} / ${_fmtMark(totalMax)}', 'TOTAL', size: 14),
 const SizedBox(width: 6),
-_rcBox(_f1(avg), 'AVERAGE', color: _gradeColor(gs)),
+_rcBox(combined ? '${(avg / maxMark * 100).toStringAsFixed(1)}%' : _f1(avg),
+combined ? 'PERCENT' : 'AVERAGE',
+color: _gradeColor(gs)),
 const SizedBox(width: 6),
 _rcBox(gs, 'GRADE', color: _gradeColor(gs), size: 20),
 const SizedBox(width: 6),
@@ -32021,7 +32195,7 @@ icon: Icons.warning_amber_rounded),
 const SizedBox(height: 14),
 LayoutBuilder(builder: (context, box) {
 final attendance = FutureBuilder<List<_AttEntry>>(
-future: _attFuture,
+future: _examAttFuture,
 builder: (context, snap) {
 final l = snap.data ?? const <_AttEntry>[];
 final p = l.where((e) => e.present).length;
@@ -32065,10 +32239,10 @@ height: 16,
 child: CircularProgressIndicator(
 strokeWidth: 2, color: Colors.white))
     : const Icon(Icons.print, size: 18),
-label: const Text('Print report card'),
+label: Text(combined ? 'Print combined report card' : 'Print report card'),
 ),
 const SizedBox(width: 8),
-if (_admin)
+if (_admin && !combined)
 _smallBtn(Icons.edit_outlined, 'Edit marks',
 () => _editMarks(v.exam, v.marks)),
 ]),
@@ -32145,9 +32319,11 @@ return const Center(child: CircularProgressIndicator());
 return ValueListenableBuilder<Map<String, Map<String, CheatEntry>>>(
 valueListenable: CheatService.byExam,
 builder: (context, _, __) {
-final views = _views(snap.data!, exam: _resultsExam);
+final views = _views(snap.data!, exams: _chosen);
 final picker = _resultsExamPicker(snap.data!);
-final shownExam = _resultsExam ?? appSettings.value.currentExam;
+final shownExam = _pickedExams.isEmpty
+? appSettings.value.currentExam
+    : _pickedExams.join(' + ');
 final addBtn = Padding(
 padding: const EdgeInsets.only(bottom: 12),
 child: Align(
@@ -32178,9 +32354,14 @@ padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
 picker,
 if (_admin) addBtn,
+// several exams ticked: ONE combined card; one exam: its report card
+if (views.length > 1)
+_examCard(_combinedView(views), true)
+else ...[
 _overallCard(views),
 for (var i = 0; i < views.length; i++)
 _examCard(views[i], i == 0),
+],
 ],
 ),
 );
@@ -32191,7 +32372,7 @@ _examCard(views[i], i == 0),
 
 // ---------------- attendance tab ----------------
 Widget _attendanceTab() => FutureBuilder<List<_AttEntry>>(
-future: _attFuture,
+future: _examAttFuture,
 builder: (context, snap) {
 if (snap.hasError) {
 return _msg('Could not load attendance: ${snap.error}', Icons.error_outline);
@@ -32202,7 +32383,7 @@ return const Center(child: CircularProgressIndicator());
 return ListView(
 padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
 children: [
-_examBadge(),
+_resultsExamPicker(const <String, ResultMarks>{}),
 if (_admin)
 Padding(
 padding: const EdgeInsets.only(bottom: 12),
@@ -32666,7 +32847,10 @@ FieldPath(['notes', e.sid]):
 });
 }
 if (!mounted) return;
-setState(() => _attFuture = _loadAttendance());
+setState(() {
+_attFuture = _loadAttendance();
+_examAttFuture = _loadAttendance(exams: _chosen);
+});
 _snack('Attendance saved');
 } catch (e) {
 _snack('Could not save attendance: $e');
@@ -32692,7 +32876,10 @@ if (r.note.isNotEmpty) 'notes': {widget.student.id: r.note},
 'updatedAt': FieldValue.serverTimestamp(),
 }, SetOptions(merge: true));
 if (!mounted) return;
-setState(() => _attFuture = _loadAttendance());
+setState(() {
+_attFuture = _loadAttendance();
+_examAttFuture = _loadAttendance(exams: _chosen);
+});
 _snack('Attendance added');
 } catch (e) {
 _snack('Could not add attendance: $e');
@@ -32723,6 +32910,7 @@ FieldPath(['notes', e.sid]): text.isEmpty ? FieldValue.delete() : text,
 if (!mounted) return;
 setState(() {
 _attFuture = _loadAttendance();
+_examAttFuture = _loadAttendance(exams: _chosen);
 });
 messenger.showSnackBar(const SnackBar(content: Text('Note saved')));
 } catch (err) {
@@ -32875,6 +33063,7 @@ tooltip: 'Refresh',
 icon: const Icon(Icons.refresh),
 onPressed: () => setState(() {
 _attFuture = _loadAttendance();
+_examAttFuture = _loadAttendance(exams: _chosen);
 _resFuture = _loadResults();
 _secFuture = _loadRealSection();
 }),
