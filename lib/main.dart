@@ -43973,41 +43973,63 @@ final out = <String, Set<String>>{};
 final ids = studentIds?.toSet(); // null = every student
 if (ids != null && ids.isEmpty) return out;
 final twins = await twinMap();
-final byDate = <String, List<String>>{};
-for (final sub in subjects) {
-final d = appSettings.value.subjectDateOf(sub, exam);
-if (d != null) {
-byDate.putIfAbsent(DateFormat('yyyy-MM-dd').format(d), () => []).add(sub);
-}
-}
 final school = SchoolService();
-for (final e in byDate.entries) {
-final docs = [
-for (final d in await school.getAttendanceRange(e.key, e.key))
-// only the registers of the chosen exam (old registers without an
-// exam are kept)
-if (exam == null ||
-exam.isEmpty ||
+final examKey =
+(exam == null || exam.isEmpty) ? '' : SchoolService.subjectKey(exam);
+// Every register of the chosen exam (old registers without an exam are
+// kept). All dates are read, so a register saved on another day than the
+// exam date is still found.
+final all = [
+for (final d in await school.getAttendanceRange('0000-00-00', '9999-12-31'))
+if (examKey.isEmpty ||
 d.exam.isEmpty ||
-SchoolService.subjectKey(d.exam) == SchoolService.subjectKey(exam))
+SchoolService.subjectKey(d.exam) == examKey)
 d
 ];
-for (final sub in e.value) {
+for (final sub in subjects) {
 final sk = SchoolService.subjectKey(sub);
+final date = appSettings.value.subjectDateOf(sub, exam);
+final dk = date == null ? null : DateFormat('yyyy-MM-dd').format(date);
 final specific = [
-for (final d in docs)
+for (final d in all)
 if (d.subject.trim().isNotEmpty &&
 SchoolService.subjectKey(d.subject) == sk)
 d
 ];
-final src = specific.isNotEmpty
-? specific
-    : [for (final d in docs) if (d.subject.trim().isEmpty) d];
+final wholeDay = [
+for (final d in all)
+if (dk != null && d.subject.trim().isEmpty && d.dateKey == dk) d
+];
+// Decide PER SECTION which register counts, so the register of one
+// section never hides the register of another section.
+final sections = <String>{
+for (final d in specific) d.sectionId,
+for (final d in wholeDay) d.sectionId,
+};
+for (final sec in sections) {
+final spec = [for (final d in specific) if (d.sectionId == sec) d];
+final onDay = [for (final d in spec) if (dk != null && d.dateKey == dk) d];
+List<AttendanceDoc> src;
+if (onDay.isNotEmpty) {
+src = onDay; // the subject's own register on the exam day
+} else {
+final day = [for (final d in wholeDay) if (d.sectionId == sec) d];
+if (day.isNotEmpty) {
+src = day; // whole-day register on the exam day
+} else if (spec.isNotEmpty) {
+// register of this subject taken on another day: use the latest
+final latest = spec.map((d) => d.dateKey).reduce(
+(x, y) => x.compareTo(y) >= 0 ? x : y);
+src = [for (final d in spec) if (d.dateKey == latest) d];
+} else {
+src = const [];
+}
+}
 for (final d in src) {
-for (final e in d.records.entries) {
-if (e.value != 'absent') continue;
-final twin = twins[e.key];
-for (final id in <String>{e.key, if (twin != null) twin}) {
+for (final r in d.records.entries) {
+if (r.value != 'absent') continue;
+final twin = twins[r.key];
+for (final id in <String>{r.key, if (twin != null) twin}) {
 if (ids == null || ids.contains(id)) {
 out.putIfAbsent(id, () => <String>{}).add(sub);
 }
@@ -44044,17 +44066,10 @@ if (my == gen && !ctrl.isClosed) ctrl.add(a);
 void listen() {
 sub?.cancel();
 sub = null;
-final keys = <String>[
-for (final s in currentSubs())
-if (appSettings.value.subjectDateOf(s, exam) != null)
-DateFormat('yyyy-MM-dd')
-    .format(appSettings.value.subjectDateOf(s, exam)!)
-]..sort();
-if (keys.isEmpty) return;
+// any register of the year can matter (a register may be saved on a day
+// other than the exam date)
 sub = FirebaseFirestore.instance
     .yearCol('attendance')
-    .where('date', isGreaterThanOrEqualTo: keys.first)
-    .where('date', isLessThanOrEqualTo: keys.last)
     .snapshots()
     .listen((_) => compute(), onError: (Object _) {});
 }
