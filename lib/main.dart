@@ -44023,8 +44023,12 @@ return out;
 /// exam day is saved or changed in Attendance, or the exam dates change.
 Stream<Map<String, Set<String>>> watchAbsentSubjects(
 Iterable<String>? studentIds, Iterable<String> subjects,
-{String? exam}) {
-final subs = subjects.toList();
+{String? exam, Iterable<String> Function()? subjectsOf}) {
+// [subjectsOf] is read every time (the subject list and the teacher's
+// scope may still be loading when a screen starts, so a copy taken once
+// can be empty / out of date and the count would stay 0).
+List<String> currentSubs() =>
+(subjectsOf != null ? subjectsOf() : subjects).toList();
 final ids = studentIds?.toList();
 final ctrl = StreamController<Map<String, Set<String>>>();
 StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? sub;
@@ -44032,7 +44036,7 @@ var gen = 0;
 Future<void> compute() async {
 final my = ++gen;
 try {
-final a = await absentSubjects(ids, subs, exam: exam);
+final a = await absentSubjects(ids, currentSubs(), exam: exam);
 if (my == gen && !ctrl.isClosed) ctrl.add(a);
 } catch (_) {} // no access to attendance: nothing to show
 }
@@ -44041,7 +44045,7 @@ void listen() {
 sub?.cancel();
 sub = null;
 final keys = <String>[
-for (final s in subs)
+for (final s in currentSubs())
 if (appSettings.value.subjectDateOf(s, exam) != null)
 DateFormat('yyyy-MM-dd')
     .format(appSettings.value.subjectDateOf(s, exam)!)
@@ -44062,11 +44066,13 @@ compute();
 
 ctrl.onListen = () {
 appSettings.addListener(onSettings);
+teacherScope.addListener(onSettings);
 listen();
 compute();
 };
 ctrl.onCancel = () {
 appSettings.removeListener(onSettings);
+teacherScope.removeListener(onSettings);
 return sub?.cancel();
 };
 return ctrl.stream;
@@ -45790,8 +45796,9 @@ StreamSubscription<Map<String, Set<String>>>? _absentSub;
 void _watchAbsent() {
 _absentSub?.cancel();
 _absentSub = _service
-    .watchAbsentSubjects(null, teacherScope.value.subjectList,
-exam: _ResultPrefs.exam)
+    .watchAbsentSubjects(null, const <String>[],
+exam: _ResultPrefs.exam,
+subjectsOf: () => teacherScope.value.subjectList)
     .listen((a) {
 if (mounted) setState(() => _absent = a);
 }, onError: (Object _) {}); // no access to attendance: nothing to show
@@ -46599,8 +46606,9 @@ StreamSubscription<Map<String, Set<String>>>? _absentSub;
 void _watchAbsent() {
 _absentSub?.cancel();
 _absentSub = _service
-    .watchAbsentSubjects(null, teacherScope.value.subjectList,
-exam: _ResultPrefs.exam)
+    .watchAbsentSubjects(null, const <String>[],
+exam: _ResultPrefs.exam,
+subjectsOf: () => teacherScope.value.subjectList)
     .listen((a) {
 if (mounted) setState(() => _absent = a);
 }, onError: (Object _) {}); // no access to attendance: nothing to show
