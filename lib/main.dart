@@ -38818,16 +38818,38 @@ class _FinanceHomeState extends State<FinanceScreen> {
 int _page = 0;
 
 @override
-Widget build(BuildContext context) => Scaffold(
-body: IndexedStack(
+Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
+// Wide screen: the three buttons sit in the blank area on the left,
+// under the page title. Narrow screen: bar at the bottom.
+final side = box.maxWidth >= 1100;
+final pages = IndexedStack(
 index: _page,
 children: const [_IncomeScreen(), ExpensesScreen(), SalariesScreen()],
+);
+return Scaffold(
+body: side
+? Stack(children: [
+pages,
+Positioned(
+left: 16,
+top: MediaQuery.of(context).padding.top + kToolbarHeight + 12,
+width: ((box.maxWidth - 720) / 2 - 32).clamp(150.0, 220.0),
+child: _FinanceTabBar(
+vertical: true,
+selected: _page,
+onChanged: (v) => setState(() => _page = v),
 ),
-bottomNavigationBar: _FinanceTabBar(
+),
+])
+    : pages,
+bottomNavigationBar: side
+? null
+    : _FinanceTabBar(
 selected: _page,
 onChanged: (v) => setState(() => _page = v),
 ),
 );
+});
 }
 
 /// The three Finance buttons (Income / Expenses / Salaries): big coloured
@@ -38835,7 +38857,9 @@ onChanged: (v) => setState(() => _page = v),
 class _FinanceTabBar extends StatelessWidget {
 final int selected;
 final ValueChanged<int> onChanged;
-const _FinanceTabBar({required this.selected, required this.onChanged});
+final bool vertical; // true = column in the side area
+const _FinanceTabBar(
+{required this.selected, required this.onChanged, this.vertical = false});
 
 static const _items = <(IconData, String, Color)>[
 (Icons.trending_up, 'Income', Color(0xFF2E7D32)),
@@ -38854,15 +38878,16 @@ child: InkWell(
 borderRadius: radius,
 onTap: () => onChanged(i),
 child: Container(
-height: 54,
-alignment: Alignment.center,
-padding: const EdgeInsets.symmetric(horizontal: 6),
+height: vertical ? 58 : 54,
+alignment: vertical ? Alignment.centerLeft : Alignment.center,
+padding: EdgeInsets.symmetric(horizontal: vertical ? 14 : 6),
 decoration: BoxDecoration(
 borderRadius: radius,
 border: Border.all(color: color, width: on ? 0 : 1.4),
 ),
 child: FittedBox(
 fit: BoxFit.scaleDown,
+alignment: Alignment.centerLeft,
 child: Row(mainAxisSize: MainAxisSize.min, children: [
 Icon(icon, size: 26, color: on ? Colors.white : color),
 const SizedBox(width: 8),
@@ -38879,7 +38904,24 @@ color: on ? Colors.white : color)),
 }
 
 @override
-Widget build(BuildContext context) => Material(
+Widget build(BuildContext context) {
+if (vertical) {
+return Material(
+elevation: 3,
+color: Theme.of(context).colorScheme.surface,
+borderRadius: BorderRadius.circular(18),
+child: Padding(
+padding: const EdgeInsets.all(10),
+child: Column(mainAxisSize: MainAxisSize.min, children: [
+for (var i = 0; i < _items.length; i++) ...[
+if (i > 0) const SizedBox(height: 10),
+SizedBox(width: double.infinity, child: _tab(i)),
+],
+]),
+),
+);
+}
+return Material(
 elevation: 10,
 color: Theme.of(context).colorScheme.surface,
 child: SafeArea(
@@ -38895,6 +38937,7 @@ Expanded(child: _tab(i)),
 ),
 ),
 );
+}
 }
 
 /// Money given to a teacher / staff member: linked to the person and to the
@@ -40290,11 +40333,42 @@ final double paid, due;
 const _FinOwe(this.name, this.cls, this.phone, this.paid, this.due);
 }
 
+/// One student of the report with the fee state of the month.
+class _FinStu {
+final String name, cls, phone;
+final String status; // free | paid | partial | unpaid
+final bool discounted; // standing discount or a discount given this month
+final double fee, discount, paid, due;
+const _FinStu(this.name, this.cls, this.phone, this.status, this.discounted,
+this.fee, this.discount, this.paid, this.due);
+
+String get statusText {
+final base = status == 'free'
+? 'Free'
+    : status == 'paid'
+? 'Paid'
+    : status == 'partial'
+? 'Partial'
+    : 'Unpaid';
+return discounted && status != 'free' ? '$base (Discounted)' : base;
+}
+}
+
+/// Fee-state filters of the report (print / PDF): key and label.
+const _finStatuses = <(String, String)>[
+('free', 'Free'),
+('partial', 'Partial'),
+('discounted', 'Discounted'),
+('paid', 'Paid'),
+('unpaid', 'Unpaid'),
+];
+
 class _FinData {
 final List<SectionInfo> classes;
 final List<_FinClassRow> rows;
 final List<_FinOwe> owe;
-const _FinData(this.classes, this.rows, this.owe);
+final List<_FinStu> list; // every student of the chosen class(es)
+const _FinData(this.classes, this.rows, this.owe, [this.list = const []]);
 
 double _sum(double Function(_FinClassRow r) f) =>
 rows.fold<double>(0, (a, r) => a + f(r));
@@ -40328,6 +40402,19 @@ late DateTime _month = DateTime(widget.month.year, widget.month.month);
 String _classId = _allClasses;
 late Future<_FinData> _future = _load();
 bool _busy = false;
+// fee states to print / save. Empty = no filter (the normal report).
+final Set<String> _status = {};
+
+bool _finMatch(_FinStu s) =>
+_status.any((k) => k == 'discounted' ? s.discounted : s.status == k);
+
+List<_FinStu> _picked(_FinData d) =>
+[for (final s in d.list) if (_finMatch(s)) s];
+
+String get _statusLabel => [
+for (final e in _finStatuses)
+if (_status.contains(e.$1)) e.$2
+].join(', ');
 
 String get _key => DateFormat('yyyy-MM').format(_month);
 String get _label => DateFormat('MMMM yyyy').format(_month);
@@ -40361,6 +40448,7 @@ disc[p.studentId] = (disc[p.studentId] ?? 0) + p.discount;
 }
 final rows = <_FinClassRow>[];
 final owe = <_FinOwe>[];
+final list = <_FinStu>[];
 for (final sec in secs) {
 if (_classId != _allClasses && sec.id != _classId) continue;
 final fee = appSettings.value.monthlyFees[sec.form] ?? 0.0;
@@ -40371,6 +40459,7 @@ var coll = 0.0, dsc = 0.0, due = 0.0, expd = 0.0;
 for (final s in mine) {
 if (s.feeFree) {
 freeN++; // free students are not charged
+list.add(_FinStu(s.name, sec.label, s.phoneText, 'free', false, 0, 0, 0, 0));
 continue;
 }
 final sfee = s.netFee(fee); // after the student's standing discount
@@ -40392,11 +40481,21 @@ paidN++;
 partialN++;
 }
 if (owed > 0) owe.add(_FinOwe(s.name, sec.label, s.phoneText, settled, owed));
+list.add(_FinStu(
+s.name,
+sec.label,
+s.phoneText,
+settled <= 0 ? 'unpaid' : (settled >= sfee ? 'paid' : 'partial'),
+s.feeDiscount > 0 || dd > 0,
+sfee,
+dd,
+c,
+owed));
 }
 rows.add(_FinClassRow(sec.label, mine.length, paidN, partialN, unpaidN, fee,
 expd, coll, dsc, due));
 }
-return _FinData(secs, rows, owe);
+return _FinData(secs, rows, owe, list);
 }
 
 void _setMonth(DateTime m) => setState(() {
@@ -40490,6 +40589,9 @@ pw.Text(c(_label),
 style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
 pw.SizedBox(height: 2),
 pw.Text(c(_className(data)), style: const pw.TextStyle(fontSize: 10)),
+if (_status.isNotEmpty)
+pw.Text('Fee status: ${c(_statusLabel)}',
+style: const pw.TextStyle(fontSize: 10)),
 pw.Text(
 'Generated ${DateFormat('MMM d, yyyy HH:mm').format(DateTime.now())}',
 style: const pw.TextStyle(fontSize: 9)),
@@ -40528,6 +40630,28 @@ _money(r.due),
 const [2, 2, 2, 2, 2, 3, 3, 3],
 'No classes.',
 ),
+if (_status.isNotEmpty)
+...table(
+'Students - $_statusLabel (${_picked(data).length})',
+['#', 'Student', 'Class', 'Phone', 'Status', 'Fee', 'Discount', 'Paid', 'Due'],
+[
+for (var i = 0; i < _picked(data).length; i++)
+[
+'${i + 1}',
+_picked(data)[i].name,
+_picked(data)[i].cls,
+_picked(data)[i].phone,
+_picked(data)[i].statusText,
+_money(_picked(data)[i].fee),
+_money(_picked(data)[i].discount),
+_money(_picked(data)[i].paid),
+_money(_picked(data)[i].due),
+]
+],
+const [1, 5, 2, 3, 3, 2, 2, 2, 2],
+'No students with this fee status.',
+)
+else
 ...table(
 'Students who owe (${data.owe.length})',
 ['#', 'Student', 'Class', 'Phone', 'Paid', 'Due'],
@@ -40555,7 +40679,9 @@ final messenger = ScaffoldMessenger.of(context);
 setState(() => _busy = true);
 try {
 final data = await _future;
-final name = 'Finance-report-$_key';
+final name = _status.isEmpty
+? 'Finance-report-$_key'
+    : 'Finance-report-$_key-${_status.toList().join('-')}';
 final bytes = await _buildPdf(data);
 if (print) {
 if (mounted) setState(() => _busy = false);
@@ -40614,6 +40740,34 @@ _future = _load();
 });
 },
 ),
+const SizedBox(height: 10),
+const Text('Print / PDF: fee status of the students',
+style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+const SizedBox(height: 2),
+const Text('Tick one or more. Nothing ticked = the normal report.',
+style: TextStyle(fontSize: 11.5, color: Colors.black54)),
+const SizedBox(height: 6),
+Wrap(spacing: 6, runSpacing: 6, children: [
+for (final e in _finStatuses)
+FilterChip(
+label: Text(
+'${e.$2} ${data.list.where((x) => e.$1 == 'discounted' ? x.discounted : x.status == e.$1).length}'),
+selected: _status.contains(e.$1),
+onSelected: (v) => setState(() {
+if (v) {
+_status.add(e.$1);
+} else {
+_status.remove(e.$1);
+}
+}),
+),
+if (_status.isNotEmpty)
+ActionChip(
+avatar: const Icon(Icons.clear, size: 16),
+label: const Text('Clear'),
+onPressed: () => setState(_status.clear),
+),
+]),
 const SizedBox(height: 10),
 Card(
 margin: EdgeInsets.zero,
@@ -40687,6 +40841,44 @@ style: const TextStyle(fontSize: 11, color: kRed)),
 ),
 ),
 const SizedBox(height: 14),
+if (_status.isNotEmpty) ...[
+Text('Students - $_statusLabel (${_picked(data).length})',
+style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+const SizedBox(height: 4),
+if (_picked(data).isEmpty)
+const Padding(
+padding: EdgeInsets.all(16),
+child: Center(child: Text('No students with this fee status.')),
+)
+else
+for (var i = 0; i < _picked(data).length; i++)
+Card(
+margin: const EdgeInsets.symmetric(vertical: 3),
+child: ListTile(
+dense: true,
+leading: CircleAvatar(
+radius: 14,
+backgroundColor: kRed,
+child: Text('${i + 1}',
+style: const TextStyle(fontSize: 11, color: Colors.white)),
+),
+title: Text(_picked(data)[i].name,
+maxLines: 2, overflow: TextOverflow.ellipsis),
+subtitle: Text(
+'${_picked(data)[i].cls} · ${_picked(data)[i].statusText}'
+'${_picked(data)[i].phone.isEmpty ? '' : ' · ${_picked(data)[i].phone}'}'),
+trailing: Text(
+_picked(data)[i].status == 'free'
+? 'Free'
+    : _picked(data)[i].due > 0
+? 'Due ${_money(_picked(data)[i].due)}'
+    : _money(_picked(data)[i].paid),
+style: TextStyle(
+color: _picked(data)[i].due > 0 ? kRed : kGreen,
+fontWeight: FontWeight.w700)),
+),
+),
+] else ...[
 Text('Students who owe (${data.owe.length})',
 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
 const SizedBox(height: 4),
@@ -40716,6 +40908,7 @@ style: const TextStyle(
 color: kRed, fontWeight: FontWeight.w700)),
 ),
 ),
+],
 ],
 );
 }
