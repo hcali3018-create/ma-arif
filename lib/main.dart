@@ -18593,16 +18593,21 @@ class AppSettings {
   /// The exam date of [subject], or null when it was not set.
   /// Key of a subject's exam date in [subjectDates]: the exam dates are kept
   /// per exam (the base exam keeps the plain subject key).
-  String dateKey(String subject) {
+  String dateKey(String subject) => dateKeyFor(subject, currentExam);
+
+  /// Same as [dateKey] but for a given exam (not only the current one).
+  String dateKeyFor(String subject, String exam) {
     final k = SchoolService.subjectKey(subject);
-    final cur = currentExam;
+    final cur = exam;
     return (paperBaseExam.isEmpty || cur == paperBaseExam)
         ? k
         : '${k}__${SchoolService.subjectKey(cur)}';
   }
 
-  DateTime? subjectDateOf(String subject) {
-    final v = subjectDates[dateKey(subject)];
+  /// Exam date of [subject]. [exam] = null: the current exam.
+  DateTime? subjectDateOf(String subject, [String? exam]) {
+    final v = subjectDates[
+    exam == null || exam.isEmpty ? dateKey(subject) : dateKeyFor(subject, exam)];
     final d = v == null ? null : DateTime.tryParse(v);
     return d == null ? null : DateTime(d.year, d.month, d.day);
   }
@@ -24412,6 +24417,7 @@ id: d.id,
 sectionId: '${d.data()['sectionId'] ?? ''}',
 dateKey: '${d.data()['date'] ?? ''}',
 subject: '${d.data()['subject'] ?? ''}',
+exam: '${d.data()['exam'] ?? ''}',
 records: _recordsOf(d.data()['records']),
 notes: _recordsOf(d.data()['notes']),
 ),
@@ -33445,6 +33451,7 @@ const kLate = Color(0xFFF39C12);
 /// One saved register: one section, one day, one subject ('' = whole day).
 class AttendanceDoc {
 final String id, sectionId, dateKey, subject;
+final String exam; // '' = saved before attendance was tied to an exam
 final Map<String, String> records; // studentId -> present | absent
 final Map<String, String> notes; // studentId -> note written for an absence
 const AttendanceDoc({
@@ -33454,6 +33461,7 @@ required this.dateKey,
 required this.subject,
 required this.records,
 this.notes = const {},
+this.exam = '',
 });
 }
 
@@ -43959,21 +43967,31 @@ return ctrl.stream;
 /// tab). If the subject has no register that day, the whole-day register is
 /// used. Subjects without an exam date are skipped.
 Future<Map<String, Set<String>>> absentSubjects(
-Iterable<String>? studentIds, Iterable<String> subjects) async {
+Iterable<String>? studentIds, Iterable<String> subjects,
+{String? exam}) async {
 final out = <String, Set<String>>{};
 final ids = studentIds?.toSet(); // null = every student
 if (ids != null && ids.isEmpty) return out;
 final twins = await twinMap();
 final byDate = <String, List<String>>{};
 for (final sub in subjects) {
-final d = appSettings.value.subjectDateOf(sub);
+final d = appSettings.value.subjectDateOf(sub, exam);
 if (d != null) {
 byDate.putIfAbsent(DateFormat('yyyy-MM-dd').format(d), () => []).add(sub);
 }
 }
 final school = SchoolService();
 for (final e in byDate.entries) {
-final docs = await school.getAttendanceRange(e.key, e.key);
+final docs = [
+for (final d in await school.getAttendanceRange(e.key, e.key))
+// only the registers of the chosen exam (old registers without an
+// exam are kept)
+if (exam == null ||
+exam.isEmpty ||
+d.exam.isEmpty ||
+SchoolService.subjectKey(d.exam) == SchoolService.subjectKey(exam))
+d
+];
 for (final sub in e.value) {
 final sk = SchoolService.subjectKey(sub);
 final specific = [
@@ -44004,7 +44022,8 @@ return out;
 /// Live version of [absentSubjects]: emits again whenever a register of an
 /// exam day is saved or changed in Attendance, or the exam dates change.
 Stream<Map<String, Set<String>>> watchAbsentSubjects(
-Iterable<String>? studentIds, Iterable<String> subjects) {
+Iterable<String>? studentIds, Iterable<String> subjects,
+{String? exam}) {
 final subs = subjects.toList();
 final ids = studentIds?.toList();
 final ctrl = StreamController<Map<String, Set<String>>>();
@@ -44013,7 +44032,7 @@ var gen = 0;
 Future<void> compute() async {
 final my = ++gen;
 try {
-final a = await absentSubjects(ids, subs);
+final a = await absentSubjects(ids, subs, exam: exam);
 if (my == gen && !ctrl.isClosed) ctrl.add(a);
 } catch (_) {} // no access to attendance: nothing to show
 }
@@ -44023,8 +44042,9 @@ sub?.cancel();
 sub = null;
 final keys = <String>[
 for (final s in subs)
-if (appSettings.value.subjectDateOf(s) != null)
-DateFormat('yyyy-MM-dd').format(appSettings.value.subjectDateOf(s)!)
+if (appSettings.value.subjectDateOf(s, exam) != null)
+DateFormat('yyyy-MM-dd')
+    .format(appSettings.value.subjectDateOf(s, exam)!)
 ]..sort();
 if (keys.isEmpty) return;
 sub = FirebaseFirestore.instance
@@ -45765,17 +45785,25 @@ Map<String, String> _twins = const {};
 Map<String, Set<String>>? _absent; // null until read from attendance
 StreamSubscription<Map<String, Set<String>>>? _absentSub;
 
+/// Reads the absent students of the exam picked in Result (again when the
+/// exam changes).
+void _watchAbsent() {
+_absentSub?.cancel();
+_absentSub = _service
+    .watchAbsentSubjects(null, teacherScope.value.subjectList,
+exam: _ResultPrefs.exam)
+    .listen((a) {
+if (mounted) setState(() => _absent = a);
+}, onError: (Object _) {}); // no access to attendance: nothing to show
+}
+
 @override
 void initState() {
 super.initState();
 _service.twinMap().then((t) {
 if (mounted) setState(() => _twins = t);
 });
-_absentSub = _service
-    .watchAbsentSubjects(null, teacherScope.value.subjectList)
-    .listen((a) {
-if (mounted) setState(() => _absent = a);
-}, onError: (Object _) {}); // no access to attendance: nothing to show
+_watchAbsent();
 }
 
 @override
@@ -46392,6 +46420,8 @@ Widget build(BuildContext context) {
 if (_exam != _ResultPrefs.exam) {
 _exam = _ResultPrefs.exam;
 _resStream = _service.watchResults(_exam);
+_absent = null;
+_watchAbsent();
 }
 return Scaffold(
 appBar: AppBar(
@@ -46563,6 +46593,18 @@ Map<String, String> _twins = const {};
 // studentId -> subjects the student was absent in on the exam day
 Map<String, Set<String>> _absent = const {};
 StreamSubscription<Map<String, Set<String>>>? _absentSub;
+
+/// Reads the absent students of the exam picked in Result (again when the
+/// exam changes).
+void _watchAbsent() {
+_absentSub?.cancel();
+_absentSub = _service
+    .watchAbsentSubjects(null, teacherScope.value.subjectList,
+exam: _ResultPrefs.exam)
+    .listen((a) {
+if (mounted) setState(() => _absent = a);
+}, onError: (Object _) {}); // no access to attendance: nothing to show
+}
 void _onLock() {
 if (mounted) setState(() {});
 }
@@ -46574,11 +46616,7 @@ super.initState();
 _service.twinMap().then((t) {
 if (mounted) setState(() => _twins = t);
 });
-_absentSub = _service
-    .watchAbsentSubjects(null, teacherScope.value.subjectList)
-    .listen((a) {
-if (mounted) setState(() => _absent = a);
-}, onError: (Object _) {}); // no access to attendance: nothing to show
+_watchAbsent();
 SubjectLockService.start();
 SubjectLockService.byExam.addListener(_onLock);
 }
@@ -46997,6 +47035,8 @@ onChanged: (v) => setState(() {
 _ResultPrefs.exam = v;
 _pinned.clear();
 _resStream = _service.watchResults(v);
+_absent = const {};
+_watchAbsent();
 }),
 ),
 const SizedBox(height: 10),
@@ -47883,7 +47923,8 @@ final all = await _service.getAllForExam(widget.exam);
 var absent = <String, Set<String>>{};
 try {
 absent = await _service.absentSubjects(
-[for (final s in widget.students) s.id], _subjects);
+[for (final s in widget.students) s.id], _subjects,
+exam: widget.exam);
 } catch (_) {} // no access to attendance: no pre-fill
 for (final s in widget.students) {
 final m = all[s.id] ?? const <String, double>{};
@@ -48678,7 +48719,8 @@ _service.get(widget.student.id, widget.exam, raw: true).then((r) async {
 var absent = <String, Set<String>>{};
 try {
 absent = await _service.absentSubjects(
-[widget.student.id], _ctrl.keys.toList());
+[widget.student.id], _ctrl.keys.toList(),
+exam: widget.exam);
 } catch (_) {} // no access to attendance: no pre-fill
 if (!mounted) return;
 setState(() {
