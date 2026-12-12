@@ -56594,12 +56594,10 @@ onChanged: (v) => setState(() => _teacherId = v),
 if (t != null) ..._teacherSetup(t),
 _card(
 'Working days of every teacher',
-'Set the days of each teacher separately.',
+'One table: tick the days each teacher works.',
 _teachers.isEmpty
 ? const Text('No teachers yet.')
-    : Column(children: [
-for (final x in _teachers) _dayRow(x),
-])),
+    : _daysTable()),
 ]);
 }
 
@@ -56725,25 +56723,67 @@ s.days.remove(d);
 _saveTeacher(t);
 }
 
-/// One teacher with the days chips (the "every teacher" list).
-Widget _dayRow(TeacherInfo t) {
-final su = _setupOf(t);
-return Padding(
-padding: const EdgeInsets.symmetric(vertical: 6),
-child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-Text(t.name, style: const TextStyle(fontWeight: FontWeight.w700)),
-const SizedBox(height: 4),
-Wrap(spacing: 6, runSpacing: 4, children: [
-for (final d in _ttDays)
-FilterChip(
-label: Text(d.substring(0, 3)),
-visualDensity: VisualDensity.compact,
-selected: su.days.contains(d),
-onSelected: (v) => _toggleDay(t, d, v),
-),
-]),
-]),
+/// All teachers in ONE table: a row per teacher, a tick per working day.
+Widget _daysTable() {
+Widget head(String t) => Padding(
+padding: const EdgeInsets.symmetric(vertical: 8),
+child: Center(
+child: Text(t,
+style: const TextStyle(
+fontSize: 12, fontWeight: FontWeight.w800))),
 );
+return LayoutBuilder(builder: (context, box) {
+final w = math.max(box.maxWidth, 190.0 + _ttDays.length * 46.0);
+return SingleChildScrollView(
+scrollDirection: Axis.horizontal,
+child: SizedBox(
+width: w,
+child: Table(
+border: TableBorder.all(color: Colors.black26, width: 0.6),
+columnWidths: {
+0: const FlexColumnWidth(),
+for (var i = 1; i <= _ttDays.length; i++)
+i: const FixedColumnWidth(46),
+},
+defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+children: [
+TableRow(
+decoration: BoxDecoration(color: Colors.grey.shade300),
+children: [
+head('Teacher'),
+for (final d in _ttDays) head(d.substring(0, 3)),
+],
+),
+for (var i = 0; i < _teachers.length; i++)
+TableRow(
+decoration: BoxDecoration(
+color: i.isOdd ? Colors.grey.shade100 : null),
+children: [
+Padding(
+padding: const EdgeInsets.symmetric(
+horizontal: 8, vertical: 6),
+child: Text(_teachers[i].name,
+style: const TextStyle(
+fontSize: 13, fontWeight: FontWeight.w600)),
+),
+for (final d in _ttDays)
+Center(
+child: Checkbox(
+visualDensity: VisualDensity.compact,
+materialTapTargetSize:
+MaterialTapTargetSize.shrinkWrap,
+value: _setupOf(_teachers[i]).days.contains(d),
+onChanged: (v) =>
+_toggleDay(_teachers[i], d, v == true),
+),
+),
+],
+),
+],
+),
+),
+);
+});
 }
 
 /// The common value of "periods per week of a class" changed: every
