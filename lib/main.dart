@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show File, Platform;
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -14239,6 +14240,7 @@ class AppPages {
   static const result = 'result';
   static const schedule = 'schedule';
   static const teachers = 'teachers';
+  static const timetable = 'timetable';
   static const finance = 'finance';
   static const discipline = 'discipline';
   static const academic = 'academic';
@@ -14254,6 +14256,7 @@ class AppPages {
     result,
     schedule,
     teachers,
+    timetable,
     finance,
     discipline,
     academic,
@@ -14269,6 +14272,7 @@ class AppPages {
     result: 'Result',
     schedule: 'Schedule',
     teachers: 'Teachers',
+    timetable: 'Timetable',
     finance: 'Finance',
     discipline: 'Discipline',
     academic: 'Academic',
@@ -15226,6 +15230,14 @@ class HomeScreen extends StatefulWidget {
       icon: Icons.badge,
       color: const Color(0xFF16A085),
       builder: (_) => const TeachersScreen(),
+    ),
+    _HomeItem(
+      page: AppPages.timetable,
+      title: 'Timetable',
+      subtitle: 'Set teachers\' days and periods, then generate the school timetable',
+      icon: Icons.calendar_month,
+      color: const Color(0xFF00838F),
+      builder: (_) => const TimetableScreen(),
     ),
     _HomeItem(
       page: AppPages.finance,
@@ -38833,7 +38845,7 @@ pages,
 Positioned(
 left: 16,
 top: MediaQuery.of(context).padding.top + kToolbarHeight + 12,
-width: ((box.maxWidth - 720) / 2 - 32).clamp(150.0, 220.0),
+width: ((box.maxWidth - 720) / 2 - 32).clamp(150.0, 220.0).toDouble(),
 child: _FinanceTabBar(
 vertical: true,
 selected: _page,
@@ -56113,4 +56125,1228 @@ maxLines: s.$1 == 'reflection' ? 2 : 4),
 ],
 );
 }
+}
+
+// ======================= TIMETABLE =======================
+
+const _ttDays = [
+'Saturday', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'
+];
+const _ttDefaultDays = [
+'Saturday', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'
+];
+
+/// One class of a teacher: a subject taught in a class (form + class letter).
+class _TtLoad {
+final String subject, form, key;
+const _TtLoad(this.subject, this.form, this.key);
+String get id => '$subject|$form|$key';
+String get classId => '$form|$key';
+String get classLabel => SectionInfo.code(form, key);
+}
+
+/// What was set for one teacher: working days and periods per week of each
+/// class (_TtLoad.id -> periods).
+class _TtSetup {
+Set<String> days;
+Map<String, int> loads;
+_TtSetup(this.days, this.loads);
+}
+
+/// Periods of the school (the same for every class and every teacher).
+class _TtConfig {
+int periods = 7, minutes = 40, breakAfter = 0, breakMinutes = 20;
+int defaultLoad = 5; // periods per week of a class, unless changed
+String start = '08:00';
+
+Map<String, dynamic> toMap() => {
+'periods': periods,
+'minutes': minutes,
+'breakAfter': breakAfter,
+'breakMinutes': breakMinutes,
+'defaultLoad': defaultLoad,
+'start': start,
+};
+
+void read(Map? m) {
+if (m == null) return;
+int n(String k, int d) => m[k] is num ? (m[k] as num).toInt() : d;
+periods = n('periods', periods).clamp(1, 12).toInt();
+minutes = n('minutes', minutes).clamp(10, 180).toInt();
+breakAfter = n('breakAfter', breakAfter).clamp(0, 11).toInt();
+breakMinutes = n('breakMinutes', breakMinutes).clamp(5, 90).toInt();
+defaultLoad = n('defaultLoad', defaultLoad).clamp(0, 30).toInt();
+final s = '${m['start'] ?? ''}';
+if (RegExp(r'^\d{1,2}:\d{2}$').hasMatch(s)) start = s;
+}
+}
+
+/// One lesson of the generated timetable.
+class _TtSlot {
+final String classId; // 'Form1|A'
+final int day, period; // day = index in _ttDays, period = 0-based
+final String teacherId, subject;
+const _TtSlot(this.classId, this.day, this.period, this.teacherId, this.subject);
+
+String get asString => '$classId|$day|$period|$teacherId|$subject';
+
+static _TtSlot? parse(String s) {
+final p = s.split('|');
+if (p.length < 6) return null;
+final d = int.tryParse(p[2]), pr = int.tryParse(p[3]);
+if (d == null || pr == null) return null;
+return _TtSlot('${p[0]}|${p[1]}', d, pr, p[4], p.sublist(5).join('|'));
+}
+}
+
+/// A lesson that still has to be placed.
+class _TtLesson {
+final String tid, subject, classId;
+final List<int> days; // indexes of the school days the teacher works
+const _TtLesson(this.tid, this.subject, this.classId, this.days);
+}
+
+/// Places the lessons: nobody is in two places at once (teacher or class),
+/// a teacher only works on the chosen days, lessons of a subject are spread
+/// over the week and the days of a class are filled from the first period.
+({List<_TtSlot> slots, List<_TtLesson> left}) _ttSolve(
+List<_TtLesson> lessons, List<int> dayNames, int periods, int seed) {
+final nDays = dayNames.length;
+final rnd = math.Random(seed);
+final tCount = <String, int>{};
+for (final l in lessons) {
+tCount[l.tid] = (tCount[l.tid] ?? 0) + 1;
+}
+double hard(_TtLesson l) =>
+(tCount[l.tid] ?? 1) / (math.max(1, l.days.length) * periods);
+final order = [...lessons]..shuffle(rnd);
+order.sort((a, b) => hard(b).compareTo(hard(a)));
+
+List<List<_TtLesson?>> cg() =>
+List.generate(nDays, (_) => List<_TtLesson?>.filled(periods, null));
+List<List<bool>> bg() =>
+List.generate(nDays, (_) => List<bool>.filled(periods, false));
+final classBusy = <String, List<List<_TtLesson?>>>{};
+final teacherBusy = <String, List<List<bool>>>{};
+final csDay = <String, List<int>>{}; // class + subject -> lessons per day
+final classDay = <String, List<int>>{};
+final tDay = <String, List<int>>{};
+
+final slots = <_TtSlot>[];
+final left = <_TtLesson>[];
+for (final l in order) {
+final cb = classBusy.putIfAbsent(l.classId, cg);
+final tb = teacherBusy.putIfAbsent(l.tid, bg);
+final cs = csDay.putIfAbsent(
+'${l.classId}|${l.subject}', () => List<int>.filled(nDays, 0));
+final cd = classDay.putIfAbsent(l.classId, () => List<int>.filled(nDays, 0));
+final td = tDay.putIfAbsent(l.tid, () => List<int>.filled(nDays, 0));
+var best = double.infinity;
+var bd = -1, bp = -1;
+for (final d in l.days) {
+for (var p = 0; p < periods; p++) {
+if (cb[d][p] != null || tb[d][p]) continue;
+var sc = cs[d] * 60.0 + cd[d] * 3.0 + td[d] * 2.0;
+if (p > cd[d]) sc += (p - cd[d]) * 4.0; // keep the class day compact
+if (p > 0 && cb[d][p - 1]?.subject == l.subject) sc += 40;
+if (p < periods - 1 && cb[d][p + 1]?.subject == l.subject) sc += 40;
+sc += rnd.nextDouble() * 2;
+if (sc < best) {
+best = sc;
+bd = d;
+bp = p;
+}
+}
+}
+if (bd < 0) {
+left.add(l);
+continue;
+}
+cb[bd][bp] = l;
+tb[bd][bp] = true;
+cs[bd]++;
+cd[bd]++;
+td[bd]++;
+slots.add(_TtSlot(l.classId, dayNames[bd], bp, l.tid, l.subject));
+}
+return (slots: slots, left: left);
+}
+
+/// Timetable: pick a teacher (Teachers tab), see the subjects, forms and
+/// classes, choose the working days and the periods of each class, apply the
+/// same to all teachers and generate the timetable of the school.
+class TimetableScreen extends StatefulWidget {
+const TimetableScreen({super.key});
+
+@override
+State<TimetableScreen> createState() => _TimetableScreenState();
+}
+
+class _TimetableScreenState extends State<TimetableScreen>
+with SingleTickerProviderStateMixin {
+late final TabController _tab = TabController(length: 3, vsync: this);
+bool _loading = true, _busy = false;
+String? _error;
+
+List<TeacherInfo> _teachers = [];
+final Map<String, List<String>> _keys = {}; // form -> class letters
+final _TtConfig _cfg = _TtConfig();
+final Map<String, _TtSetup> _setups = {};
+List<_TtSlot> _slots = [];
+List<String> _unplaced = [];
+DateTime? _genAt;
+String? _teacherId;
+
+bool _byClass = true;
+bool _viewAll = true;
+final Set<String> _viewSel = {};
+
+DocumentReference<Map<String, dynamic>> get _doc =>
+FirebaseFirestore.instance.settingsDoc('timetable');
+
+StreamSubscription<List<TeacherInfo>>? _tSub;
+StreamSubscription<List<SectionInfo>>? _sSub;
+
+@override
+void initState() {
+super.initState();
+// live lists: every person of the Teachers tab and every class
+_tSub = TeacherService().watch().listen((l) {
+if (mounted) setState(() => _teachers = l);
+}, onError: (_) {});
+_sSub = SchoolService().watchSections().listen((secs) {
+final keys = <String, Set<String>>{};
+for (final s in secs) {
+(keys[s.form] ??= <String>{}).add(s.classKey);
+}
+_keys.clear();
+keys.forEach((f, ks) => _keys[f] = ks.toList()..sort());
+if (mounted) setState(() {});
+}, onError: (_) {});
+_load();
+}
+
+@override
+void dispose() {
+_tSub?.cancel();
+_sSub?.cancel();
+_tab.dispose();
+super.dispose();
+}
+
+Future<void> _load() async {
+try {
+final snap = await _doc.get();
+final m = snap.data() ?? {};
+_cfg.read(m['config'] is Map ? m['config'] as Map : null);
+final t = m['teachers'];
+if (t is Map) {
+t.forEach((k, v) {
+if (v is! Map) return;
+final days = <String>{};
+final dl = v['days'];
+if (dl is List) {
+for (final d in dl) {
+if (d is String && _ttDays.contains(d)) days.add(d);
+}
+}
+final loads = <String, int>{};
+final ll = v['loads'];
+if (ll is List) {
+for (final e in ll) {
+if (e is Map) {
+loads['${e['s']}|${e['f']}|${e['k']}'] =
+e['n'] is num ? (e['n'] as num).toInt() : 0;
+}
+}
+}
+_setups['$k'] = _TtSetup(days, loads);
+});
+}
+final r = m['result'];
+if (r is Map) {
+final sl = r['slots'];
+if (sl is List) {
+_slots = [
+for (final e in sl)
+if (e is String && _TtSlot.parse(e) != null) _TtSlot.parse(e)!
+];
+}
+final up = r['unplaced'];
+if (up is List) _unplaced = [for (final e in up) '$e'];
+final at = r['at'];
+if (at is Timestamp) _genAt = at.toDate();
+}
+if (mounted) setState(() => _loading = false);
+} catch (e) {
+if (mounted) {
+setState(() {
+_error = '$e';
+_loading = false;
+});
+}
+}
+}
+
+Future<void> _write(Map<String, dynamic> data) async {
+try {
+await _doc.set(data, SetOptions(merge: true));
+} catch (e) {
+if (mounted) {
+ScaffoldMessenger.of(context)
+    .showSnackBar(SnackBar(content: Text('Could not save: $e')));
+}
+}
+}
+
+// ---------------------------------------------------------------- data
+
+TeacherInfo? _teacherById(String? id) {
+for (final t in _teachers) {
+if (t.id == id) return t;
+}
+return null;
+}
+
+String _teacherName(String id) => _teacherById(id)?.name ?? 'Teacher';
+
+/// Subject + form + class of a teacher: the classes of the form (or only
+/// the classes ticked for the teacher in the Teachers tab).
+List<_TtLoad> _loadsOf(TeacherInfo t) {
+final out = <_TtLoad>[];
+for (final sub in ExamService.subjects) {
+final forms = t.assignments[sub];
+if (forms == null) continue;
+for (final f in forms) {
+final all = _keys[f] ?? const <String>[];
+final only = t.formClasses[f];
+final ks = only == null
+? all
+    : [for (final k in all) if (only.contains(k)) k];
+for (final k in ks) {
+out.add(_TtLoad(sub, f, k));
+}
+}
+}
+return out;
+}
+
+_TtSetup _setupOf(TeacherInfo t) =>
+_setups[t.id] ?? _TtSetup({..._ttDefaultDays}, {});
+
+_TtSetup _ensureSetup(TeacherInfo t) =>
+_setups.putIfAbsent(t.id, () => _TtSetup({..._ttDefaultDays}, {}));
+
+int _periodsOf(_TtSetup s, _TtLoad l) => s.loads[l.id] ?? _cfg.defaultLoad;
+
+Map<String, dynamic> _setupMap(TeacherInfo t, _TtSetup s) => {
+'days': [for (final d in _ttDays) if (s.days.contains(d)) d],
+'loads': [
+for (final l in _loadsOf(t))
+{'s': l.subject, 'f': l.form, 'k': l.key, 'n': _periodsOf(s, l)}
+],
+};
+
+Future<void> _saveTeacher(TeacherInfo t) =>
+_write({'teachers': {t.id: _setupMap(t, _ensureSetup(t))}});
+
+Future<void> _saveCfg() => _write({'config': _cfg.toMap()});
+
+List<String> _times() {
+final parts = _cfg.start.split(':');
+var m = (int.tryParse(parts[0]) ?? 8) * 60 +
+(parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0);
+String f(int x) =>
+'${(x ~/ 60).toString().padLeft(2, '0')}:${(x % 60).toString().padLeft(2, '0')}';
+final out = <String>[];
+for (var p = 0; p < _cfg.periods; p++) {
+out.add('${f(m)}-${f(m + _cfg.minutes)}');
+m += _cfg.minutes;
+if (_cfg.breakAfter == p + 1) m += _cfg.breakMinutes;
+}
+return out;
+}
+
+// ------------------------------------------------------- small widgets
+
+Widget _card(String title, String? sub, Widget child) => Card(
+margin: const EdgeInsets.only(bottom: 12),
+elevation: 0,
+color: Colors.white,
+shape: _kSettingsCardShape,
+child: Padding(
+padding: const EdgeInsets.all(16),
+child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+Text(title,
+style:
+const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+if (sub != null) ...[
+const SizedBox(height: 2),
+Text(sub,
+style: const TextStyle(fontSize: 12, color: Colors.black54)),
+],
+const SizedBox(height: 10),
+child,
+]),
+),
+);
+
+Widget _miniBtn(IconData icon, VoidCallback? onTap) => IconButton(
+onPressed: onTap,
+icon: Icon(icon, size: 18),
+padding: EdgeInsets.zero,
+constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+visualDensity: VisualDensity.compact,
+);
+
+Widget _stepRow(String label, int v, int min, int max, ValueChanged<int> on,
+{int step = 1, String suffix = ''}) =>
+Row(children: [
+Expanded(child: Text(label)),
+_miniBtn(Icons.remove, v > min ? () => on(math.max(min, v - step)) : null),
+SizedBox(
+width: 64,
+child: Center(
+child: Text('$v$suffix',
+style: const TextStyle(fontWeight: FontWeight.w700)))),
+_miniBtn(Icons.add, v < max ? () => on(math.min(max, v + step)) : null),
+]);
+
+Future<void> _pickStart() async {
+final p = _cfg.start.split(':');
+final t = await showTimePicker(
+context: context,
+initialTime: TimeOfDay(
+hour: int.tryParse(p[0]) ?? 8,
+minute: p.length > 1 ? int.tryParse(p[1]) ?? 0 : 0));
+if (t == null) return;
+setState(() => _cfg.start =
+'${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}');
+_saveCfg();
+}
+
+// ------------------------------------------------------------ SETUP tab
+
+Widget _setupTab() {
+final t = _teacherById(_teacherId);
+return ListView(padding: const EdgeInsets.all(16), children: [
+_card('1. Periods of the school (common for all teachers)',
+'Set once. They apply to every class and every teacher.',
+Column(children: [
+_stepRow('Periods per day', _cfg.periods, 1, 12, (v) {
+setState(() {
+_cfg.periods = v;
+if (_cfg.breakAfter >= v) _cfg.breakAfter = 0;
+});
+_saveCfg();
+}),
+_stepRow('Minutes per period', _cfg.minutes, 10, 180, (v) {
+setState(() => _cfg.minutes = v);
+_saveCfg();
+}, step: 5, suffix: ' min'),
+Row(children: [
+const Expanded(child: Text('First period starts')),
+OutlinedButton.icon(
+onPressed: _pickStart,
+icon: const Icon(Icons.schedule, size: 18),
+label: Text(_cfg.start)),
+]),
+_stepRow('Break after period (0 = none)', _cfg.breakAfter, 0,
+_cfg.periods - 1, (v) {
+setState(() => _cfg.breakAfter = v);
+_saveCfg();
+}),
+if (_cfg.breakAfter > 0)
+_stepRow('Break length', _cfg.breakMinutes, 5, 90, (v) {
+setState(() => _cfg.breakMinutes = v);
+_saveCfg();
+}, step: 5, suffix: ' min'),
+_stepRow('Periods per week of a class', _cfg.defaultLoad, 0, 30,
+(v) {
+final old = _cfg.defaultLoad;
+setState(() => _cfg.defaultLoad = v);
+_saveCfg();
+_spreadDefault(old, v);
+}),
+])),
+_card(
+'2. Teacher',
+'Choose a teacher from the Teachers tab.',
+_teachers.isEmpty
+? const Text('No teachers yet. Add them in the Teachers tab.')
+    : DropdownButtonFormField<String>(
+value: t?.id,
+isExpanded: true,
+decoration: const InputDecoration(
+labelText: 'Teacher',
+border: OutlineInputBorder(),
+isDense: true),
+items: [
+for (final x in _teachers)
+DropdownMenuItem(
+value: x.id,
+child: Text(
+x.role == 'Teacher' ? x.name : '${x.name} (${x.role})',
+overflow: TextOverflow.ellipsis)),
+],
+onChanged: (v) => setState(() => _teacherId = v),
+)),
+if (t != null) ..._teacherSetup(t),
+_card(
+'Working days of every teacher',
+'Set the days of each teacher separately.',
+_teachers.isEmpty
+? const Text('No teachers yet.')
+    : Column(children: [
+for (final x in _teachers) _dayRow(x),
+])),
+]);
+}
+
+List<Widget> _teacherSetup(TeacherInfo t) {
+final rows = _loadsOf(t);
+final su = _setupOf(t);
+final bySubject = <String, Map<String, List<_TtLoad>>>{};
+for (final l in rows) {
+((bySubject[l.subject] ??= {})[l.form] ??= []).add(l);
+}
+final total = rows.fold<int>(0, (a, l) => a + _periodsOf(su, l));
+final maxOf = su.days.length * _cfg.periods;
+return [
+_card(
+'3. Subjects, forms and classes',
+'Periods per week of each class of ${t.name}.',
+rows.isEmpty
+? const Text(
+'This teacher has no subject / class yet. Set them in the Teachers tab.')
+    : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+for (final sub in ExamService.subjects)
+if (bySubject[sub] != null) ...[
+Padding(
+padding: const EdgeInsets.only(top: 6, bottom: 4),
+child: Text(sub,
+style: const TextStyle(
+fontWeight: FontWeight.w800, color: kBlue)),
+),
+for (final f in ExamService.forms)
+if (bySubject[sub]![f] != null) ...[
+Text(f,
+style: const TextStyle(
+fontSize: 12, color: Colors.black54)),
+const SizedBox(height: 4),
+Wrap(spacing: 8, runSpacing: 8, children: [
+for (final l in bySubject[sub]![f]!)
+Container(
+padding: const EdgeInsets.symmetric(
+horizontal: 8, vertical: 6),
+decoration: BoxDecoration(
+border: Border.all(color: Colors.black26),
+borderRadius: BorderRadius.circular(10)),
+child: Column(
+mainAxisSize: MainAxisSize.min,
+children: [
+Text(l.classLabel,
+style: const TextStyle(
+fontWeight: FontWeight.w700)),
+Row(mainAxisSize: MainAxisSize.min, children: [
+_miniBtn(
+Icons.remove,
+_periodsOf(su, l) > 0
+? () => _setLoad(
+t, l, _periodsOf(su, l) - 1)
+    : null),
+SizedBox(
+width: 28,
+child: Center(
+child: Text('${_periodsOf(su, l)}',
+style: const TextStyle(
+fontWeight:
+FontWeight.w700)))),
+_miniBtn(
+Icons.add,
+_periodsOf(su, l) < 30
+? () => _setLoad(
+t, l, _periodsOf(su, l) + 1)
+    : null),
+]),
+]),
+),
+]),
+const SizedBox(height: 8),
+],
+],
+TextButton.icon(
+onPressed: () {
+final s = _ensureSetup(t);
+setState(() {
+for (final l in rows) {
+s.loads[l.id] = _cfg.defaultLoad;
+}
+});
+_saveTeacher(t);
+},
+icon: const Icon(Icons.restart_alt, size: 18),
+label: Text('Set every class to ${_cfg.defaultLoad} periods'),
+),
+]),
+),
+_card(
+'4. Days ${t.name} works',
+'Only this teacher. Other teachers keep their own days.',
+Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+Wrap(spacing: 8, runSpacing: 4, children: [
+for (final d in _ttDays)
+FilterChip(
+label: Text(d),
+selected: su.days.contains(d),
+onSelected: (v) => _toggleDay(t, d, v),
+),
+]),
+const SizedBox(height: 10),
+Text(
+'Teaching $total periods per week (room for $maxOf: ${su.days.length} days x ${_cfg.periods} periods).',
+style: TextStyle(
+color: total > maxOf ? kRed : Colors.black87,
+fontWeight: FontWeight.w600)),
+]),
+),
+];
+}
+
+void _toggleDay(TeacherInfo t, String d, bool v) {
+final s = _ensureSetup(t);
+setState(() {
+if (v) {
+s.days.add(d);
+} else {
+s.days.remove(d);
+}
+});
+_saveTeacher(t);
+}
+
+/// One teacher with the days chips (the "every teacher" list).
+Widget _dayRow(TeacherInfo t) {
+final su = _setupOf(t);
+return Padding(
+padding: const EdgeInsets.symmetric(vertical: 6),
+child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+Text(t.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+const SizedBox(height: 4),
+Wrap(spacing: 6, runSpacing: 4, children: [
+for (final d in _ttDays)
+FilterChip(
+label: Text(d.substring(0, 3)),
+visualDensity: VisualDensity.compact,
+selected: su.days.contains(d),
+onSelected: (v) => _toggleDay(t, d, v),
+),
+]),
+]),
+);
+}
+
+/// The common value of "periods per week of a class" changed: every
+/// teacher's class that still had the old value gets the new one (a class
+/// changed by hand for one teacher is kept).
+Future<void> _spreadDefault(int old, int v) async {
+if (old == v) return;
+final all = <String, dynamic>{};
+for (final t in _teachers) {
+final su = _setups[t.id];
+if (su == null) continue;
+for (final l in _loadsOf(t)) {
+if (_periodsOf(su, l) == old) su.loads[l.id] = v;
+}
+all[t.id] = _setupMap(t, su);
+}
+if (mounted) setState(() {});
+if (all.isNotEmpty) await _write({'teachers': all});
+}
+
+void _setLoad(TeacherInfo t, _TtLoad l, int v) {
+final s = _ensureSetup(t);
+// keep the other rows as they are shown, then change this one
+for (final r in _loadsOf(t)) {
+s.loads.putIfAbsent(r.id, () => _cfg.defaultLoad);
+}
+setState(() => s.loads[l.id] = v);
+_saveTeacher(t);
+}
+
+// --------------------------------------------------------- GENERATE tab
+
+List<String> _schoolDays() {
+final used = <String>{};
+for (final t in _teachers) {
+if (_loadsOf(t).isEmpty) continue;
+used.addAll(_setupOf(t).days);
+}
+return [for (final d in _ttDays) if (used.contains(d)) d];
+}
+
+Future<void> _generate() async {
+final days = _schoolDays();
+final lessons = <_TtLesson>[];
+for (final t in _teachers) {
+final rows = _loadsOf(t);
+if (rows.isEmpty) continue;
+final su = _setupOf(t);
+final dIdx = [
+for (var i = 0; i < days.length; i++)
+if (su.days.contains(days[i])) i
+];
+if (dIdx.isEmpty) continue;
+for (final l in rows) {
+for (var k = 0; k < _periodsOf(su, l); k++) {
+lessons.add(_TtLesson(t.id, l.subject, l.classId, dIdx));
+}
+}
+}
+if (lessons.isEmpty) {
+ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+content: Text(
+'Nothing to generate: set the days and periods of the teachers first.')));
+return;
+}
+setState(() => _busy = true);
+try {
+await Future<void>.delayed(const Duration(milliseconds: 60));
+final dayNames = [for (final d in days) _ttDays.indexOf(d)];
+({List<_TtSlot> slots, List<_TtLesson> left})? best;
+for (var seed = 1; seed <= 40; seed++) {
+final r = _ttSolve(lessons, dayNames, _cfg.periods, seed);
+if (best == null || r.left.length < best.left.length) best = r;
+if (r.left.isEmpty) break;
+}
+final res = best!;
+final counts = <String, int>{};
+for (final l in res.left) {
+final k = '${l.tid}|${l.subject}|${l.classId}';
+counts[k] = (counts[k] ?? 0) + 1;
+}
+final unplaced = <String>[];
+counts.forEach((k, n) {
+final p = k.split('|');
+final cls = SectionInfo.code(p[2], p.length > 3 ? p[3] : '');
+unplaced.add(
+'${_teacherName(p[0])} - ${p[1]} - $cls: $n period${n == 1 ? '' : 's'} not placed');
+});
+unplaced.sort();
+_slots = res.slots;
+_unplaced = unplaced;
+_genAt = DateTime.now();
+_viewAll = true;
+_viewSel.clear();
+await _write({
+'result': {
+'slots': [for (final s in _slots) s.asString],
+'unplaced': _unplaced,
+'at': FieldValue.serverTimestamp(),
+}
+});
+if (!mounted) return;
+_tab.animateTo(2);
+} catch (e) {
+if (mounted) {
+ScaffoldMessenger.of(context)
+    .showSnackBar(SnackBar(content: Text('Could not generate: $e')));
+}
+} finally {
+if (mounted) setState(() => _busy = false);
+}
+}
+
+Widget _generateTab() {
+var lessons = 0;
+final rows = <Widget>[];
+final perClass = <String, int>{};
+for (final t in _teachers) {
+final loads = _loadsOf(t);
+if (loads.isEmpty) continue;
+final su = _setupOf(t);
+final n = loads.fold<int>(0, (a, l) => a + _periodsOf(su, l));
+for (final l in loads) {
+perClass[l.classId] = (perClass[l.classId] ?? 0) + _periodsOf(su, l);
+}
+lessons += n;
+final saved = _setups.containsKey(t.id);
+rows.add(ListTile(
+dense: true,
+leading: Icon(saved ? Icons.check_circle : Icons.circle_outlined,
+color: saved ? kGreen : Colors.black38, size: 20),
+title: Text(t.name),
+subtitle: Text(
+'${su.days.length} days, ${loads.length} classes${saved ? '' : ' (default setup)'}'),
+trailing: Text('$n periods',
+style: const TextStyle(fontWeight: FontWeight.w700)),
+onTap: () {
+setState(() => _teacherId = t.id);
+_tab.animateTo(0);
+},
+));
+}
+final days = _schoolDays();
+final room = days.length * _cfg.periods;
+final over = [
+for (final e in perClass.entries)
+if (e.value > room)
+'${SectionInfo.code(e.key.split('|')[0], e.key.split('|').length > 1 ? e.key.split('|')[1] : '')}: ${e.value} periods for $room places'
+]..sort();
+return ListView(padding: const EdgeInsets.all(16), children: [
+_card(
+'Generate the school timetable',
+'$lessons periods of ${rows.length} teachers on ${days.length} days, ${_cfg.periods} periods a day.',
+Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+if (over.isNotEmpty) ...[
+const Text('Too many periods for these classes:',
+style: TextStyle(color: kRed, fontWeight: FontWeight.w700)),
+for (final o in over) Text(o, style: const TextStyle(color: kRed)),
+const SizedBox(height: 8),
+],
+FilledButton.icon(
+onPressed: _busy ? null : _generate,
+icon: _busy
+? const SizedBox(
+width: 18,
+height: 18,
+child: CircularProgressIndicator(strokeWidth: 2))
+    : const Icon(Icons.auto_awesome),
+label: Text(_slots.isEmpty ? 'Generate timetable' : 'Generate again'),
+),
+if (_genAt != null) ...[
+const SizedBox(height: 8),
+Text(
+'Last generated ${DateFormat('MMM d, yyyy HH:mm').format(_genAt!)}: ${_slots.length} periods placed.',
+style: const TextStyle(fontSize: 12, color: Colors.black54)),
+],
+]),
+),
+if (_unplaced.isNotEmpty)
+_card(
+'Could not be placed (${_unplaced.length})',
+'Give the teacher more days or fewer periods, then generate again.',
+Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+for (final u in _unplaced)
+Padding(
+padding: const EdgeInsets.symmetric(vertical: 2),
+child: Text(u, style: const TextStyle(color: kRed))),
+]),
+),
+_card('Teachers', 'Tap a teacher to change the setup.',
+Column(children: rows.isEmpty
+? [const Text('No teacher has subjects and classes yet.')]
+    : rows)),
+]);
+}
+
+// ------------------------------------------------------- TIMETABLE tab
+
+List<(String, String)> _viewItems() {
+if (_byClass) {
+final used = {for (final s in _slots) s.classId};
+return [
+for (final f in ExamService.forms)
+for (final k in _keys[f] ?? const <String>[])
+if (used.contains('$f|$k')) ('$f|$k', 'Class ${SectionInfo.code(f, k)}')
+];
+}
+final used = {for (final s in _slots) s.teacherId};
+return [
+for (final t in _teachers)
+if (used.contains(t.id)) (t.id, t.name)
+];
+}
+
+List<(String, String)> _viewChosen(List<(String, String)> items) => _viewAll
+? items
+    : [for (final i in items) if (_viewSel.contains(i.$1)) i];
+
+String _cellText(_TtSlot? s) {
+if (s == null) return '';
+if (_byClass) return '${s.subject}\n${_teacherName(s.teacherId)}';
+final p = s.classId.split('|');
+return '${SectionInfo.code(p[0], p.length > 1 ? p[1] : '')}\n${s.subject}';
+}
+
+List<int> _resultDays() =>
+({for (final s in _slots) s.day}.toList()..sort());
+
+/// Rows of one timetable: (period label, is a break, cell of every day).
+List<(String, bool, List<String>)> _gridRows(String id, List<int> days) {
+final times = _times();
+final map = <String, _TtSlot>{};
+for (final s in _slots) {
+if (_byClass ? s.classId == id : s.teacherId == id) {
+map['${s.day}|${s.period}'] = s;
+}
+}
+final out = <(String, bool, List<String>)>[];
+for (var p = 0; p < _cfg.periods; p++) {
+out.add((
+'${p + 1}\n${times[p]}',
+false,
+[for (final d in days) _cellText(map['$d|$p'])]
+));
+if (_cfg.breakAfter == p + 1) {
+out.add(('Break\n${_cfg.breakMinutes} min', true, [for (final _ in days) '']));
+}
+}
+return out;
+}
+
+Widget _gridCard(String id, String title) {
+final days = _resultDays();
+final rows = _gridRows(id, days);
+Widget cell(String t, {bool head = false}) => Padding(
+padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
+child: Text(t,
+textAlign: TextAlign.center,
+style: TextStyle(
+fontSize: 11.5,
+fontWeight: head ? FontWeight.w800 : FontWeight.w500)),
+);
+return Card(
+margin: const EdgeInsets.only(bottom: 14),
+elevation: 0,
+color: Colors.white,
+shape: _kSettingsCardShape,
+child: Padding(
+padding: const EdgeInsets.all(12),
+child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+Text(title,
+style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+const SizedBox(height: 8),
+LayoutBuilder(builder: (context, box) {
+final w = math.max(box.maxWidth, 90.0 + days.length * 110.0);
+return SingleChildScrollView(
+scrollDirection: Axis.horizontal,
+child: SizedBox(
+width: w,
+child: Table(
+border: TableBorder.all(color: Colors.black26, width: 0.6),
+columnWidths: const {0: FixedColumnWidth(90)},
+defaultColumnWidth: const FlexColumnWidth(),
+defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+children: [
+TableRow(
+decoration: BoxDecoration(color: Colors.grey.shade300),
+children: [
+cell('Period', head: true),
+for (final d in days) cell(_ttDays[d], head: true),
+],
+),
+for (final r in rows)
+TableRow(
+decoration: BoxDecoration(
+color: r.$2 ? Colors.amber.shade50 : null),
+children: [
+cell(r.$1, head: true),
+for (final c in r.$3) cell(c),
+],
+),
+],
+),
+),
+);
+}),
+]),
+),
+);
+}
+
+Future<void> _chooseView(List<(String, String)> items) async {
+final sel = {
+for (final i in items)
+if (_viewAll || _viewSel.contains(i.$1)) i.$1
+};
+var q = '';
+final r = await showDialog<Set<String>>(
+context: context,
+builder: (ctx) => StatefulBuilder(builder: (ctx, setD) {
+final shown = [
+for (final i in items)
+if (i.$2.toLowerCase().contains(q.trim().toLowerCase())) i
+];
+return AlertDialog(
+title: Text(_byClass ? 'Choose classes' : 'Choose teachers'),
+contentPadding: const EdgeInsets.fromLTRB(8, 12, 8, 0),
+content: SizedBox(
+width: 380,
+height: 420,
+child: Column(children: [
+Padding(
+padding: const EdgeInsets.symmetric(horizontal: 12),
+child: TextField(
+decoration: const InputDecoration(
+prefixIcon: Icon(Icons.search),
+hintText: 'Search',
+isDense: true),
+onChanged: (v) => setD(() => q = v),
+),
+),
+CheckboxListTile(
+value: sel.length == items.length,
+title: Text('All (${items.length})',
+style: const TextStyle(fontWeight: FontWeight.w700)),
+controlAffinity: ListTileControlAffinity.leading,
+onChanged: (v) => setD(() {
+if (v == true) {
+sel.addAll([for (final i in items) i.$1]);
+} else {
+sel.clear();
+}
+}),
+),
+const Divider(height: 1),
+Expanded(
+child: ListView(children: [
+for (final i in shown)
+CheckboxListTile(
+value: sel.contains(i.$1),
+title: Text(i.$2),
+controlAffinity: ListTileControlAffinity.leading,
+onChanged: (v) => setD(() {
+if (v == true) {
+sel.add(i.$1);
+} else {
+sel.remove(i.$1);
+}
+}),
+),
+]),
+),
+]),
+),
+actions: [
+TextButton(
+onPressed: () => Navigator.pop(ctx),
+child: const Text('Cancel')),
+FilledButton(
+onPressed: sel.isEmpty ? null : () => Navigator.pop(ctx, sel),
+child: Text('Show (${sel.length})')),
+],
+);
+}),
+);
+if (r == null || !mounted) return;
+setState(() {
+_viewSel
+..clear()
+..addAll(r);
+_viewAll = r.length == items.length;
+});
+}
+
+Widget _viewTab() {
+if (_slots.isEmpty) {
+return const Center(
+child: Padding(
+padding: EdgeInsets.all(24),
+child: Text(
+'There is no timetable yet.\nSet the teachers, then press Generate.',
+textAlign: TextAlign.center),
+),
+);
+}
+final items = _viewItems();
+final chosen = _viewChosen(items);
+return Column(children: [
+Padding(
+padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+child: Wrap(
+spacing: 12,
+runSpacing: 8,
+crossAxisAlignment: WrapCrossAlignment.center,
+children: [
+SegmentedButton<bool>(
+segments: const [
+ButtonSegment(
+value: true, label: Text('Classes'), icon: Icon(Icons.groups)),
+ButtonSegment(
+value: false,
+label: Text('Teachers'),
+icon: Icon(Icons.person)),
+],
+selected: {_byClass},
+onSelectionChanged: (v) => setState(() {
+_byClass = v.first;
+_viewAll = true;
+_viewSel.clear();
+}),
+),
+OutlinedButton.icon(
+onPressed: () => _chooseView(items),
+icon: const Icon(Icons.checklist, size: 18),
+label: Text(_viewAll
+? 'All (${items.length})'
+    : '${chosen.length} of ${items.length}'),
+),
+]),
+),
+Expanded(
+child: ListView(padding: const EdgeInsets.all(16), children: [
+for (final i in chosen) _gridCard(i.$1, i.$2),
+]),
+),
+]);
+}
+
+// ------------------------------------------------------------ print/PDF
+
+Future<Uint8List> _buildPdf(List<(String, String)> chosen) async {
+String c(String t) => t.replaceAll('–', '-').replaceAll('·', '-');
+final days = _resultDays();
+final logoImg = pdfLogoImage(LogoPlace.sections);
+final doc = pw.Document();
+pw.Widget cell(String t, {bool head = false, PdfColor? fill}) => pw.Container(
+color: fill,
+padding: const pw.EdgeInsets.symmetric(horizontal: 3, vertical: 5),
+child: pw.Text(c(t),
+textAlign: pw.TextAlign.center,
+style: pw.TextStyle(
+fontSize: 8.5,
+fontWeight: head ? pw.FontWeight.bold : pw.FontWeight.normal)),
+);
+for (final i in chosen) {
+final rows = _gridRows(i.$1, days);
+doc.addPage(pw.Page(
+pageTheme: pw.PageTheme(
+pageFormat: PdfPageFormat.a4.landscape,
+margin: const pw.EdgeInsets.all(28),
+buildBackground: pdfWatermark(LogoPlace.sections),
+),
+build: (ctx) => pw.Column(
+crossAxisAlignment: pw.CrossAxisAlignment.start,
+children: [
+if (logoImg != null) pdfLogoBlock(logoImg),
+pw.Text('TIMETABLE',
+style:
+pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 3),
+pw.Text(c(i.$2),
+style:
+pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+pw.SizedBox(height: 10),
+pw.Table(
+border: pw.TableBorder.all(width: 0.5),
+columnWidths: {0: const pw.FixedColumnWidth(62)},
+defaultColumnWidth: const pw.FlexColumnWidth(),
+defaultVerticalAlignment: pw.TableCellVerticalAlignment.middle,
+children: [
+pw.TableRow(children: [
+cell('Period', head: true, fill: PdfColors.grey300),
+for (final d in days)
+cell(_ttDays[d], head: true, fill: PdfColors.grey300),
+]),
+for (final r in rows)
+pw.TableRow(children: [
+cell(r.$1, head: true),
+for (final t in r.$3)
+cell(t, fill: r.$2 ? PdfColors.amber50 : null),
+]),
+],
+),
+]),
+));
+}
+return doc.save();
+}
+
+Future<void> _export(bool print) async {
+final messenger = ScaffoldMessenger.of(context);
+if (_slots.isEmpty) {
+messenger.showSnackBar(
+const SnackBar(content: Text('Generate the timetable first.')));
+return;
+}
+final chosen = _viewChosen(_viewItems());
+if (chosen.isEmpty) return;
+setState(() => _busy = true);
+try {
+final name = chosen.length == 1
+? 'Timetable-${chosen.first.$2.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '-')}'
+    : 'Timetable';
+final bytes = await _buildPdf(chosen);
+if (print) {
+if (mounted) setState(() => _busy = false);
+await Printing.layoutPdf(name: name, onLayout: (_) async => bytes);
+} else {
+final path =
+await _downloadInBrowser(bytes, '$name.pdf', 'application/pdf');
+messenger.showSnackBar(SnackBar(
+duration: const Duration(seconds: 6),
+content: Text(path == null && !kIsWeb
+? 'Download cancelled (nothing was saved).'
+    : 'PDF saved${path == null ? ' - check your Downloads folder' : '\nSaved to: $path'}')));
+}
+} catch (e) {
+messenger.showSnackBar(
+SnackBar(content: Text('$e'.replaceFirst('Exception: ', ''))));
+} finally {
+if (mounted) setState(() => _busy = false);
+}
+}
+
+@override
+Widget build(BuildContext context) => Scaffold(
+appBar: AppBar(
+title: const Text('Timetable'),
+actions: [
+if (_busy)
+const Padding(
+padding: EdgeInsets.symmetric(horizontal: 14),
+child: Center(
+child: SizedBox(
+width: 20,
+height: 20,
+child: CircularProgressIndicator(strokeWidth: 2)),
+),
+)
+else ...[
+_BarAction(
+label: 'Print',
+tooltip: 'Print the timetable',
+icon: Icons.print,
+color: const Color(0xFF546E7A),
+onTap: () => _export(true),
+),
+_BarAction(
+label: 'PDF',
+tooltip: 'Save as PDF',
+icon: Icons.picture_as_pdf,
+color: const Color(0xFFC62828),
+onTap: () => _export(false),
+),
+const SizedBox(width: 6),
+],
+],
+bottom: TabBar(controller: _tab, tabs: const [
+Tab(icon: Icon(Icons.tune), text: 'Setup'),
+Tab(icon: Icon(Icons.auto_awesome), text: 'Generate'),
+Tab(icon: Icon(Icons.calendar_view_week), text: 'Timetable'),
+]),
+),
+body: _loading
+? const Center(child: CircularProgressIndicator())
+    : _error != null
+? Center(
+child: Padding(
+padding: const EdgeInsets.all(24),
+child: Text('Could not load the timetable: $_error',
+textAlign: TextAlign.center)))
+    : TabBarView(controller: _tab, children: [
+Align(
+alignment: Alignment.topCenter,
+child: ConstrainedBox(
+constraints: const BoxConstraints(maxWidth: 720),
+child: _setupTab())),
+Align(
+alignment: Alignment.topCenter,
+child: ConstrainedBox(
+constraints: const BoxConstraints(maxWidth: 720),
+child: _generateTab())),
+_viewTab(),
+]),
+);
 }
